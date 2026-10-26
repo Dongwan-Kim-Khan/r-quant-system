@@ -100,7 +100,7 @@ def scan_tickers():
     
     # Save Report
     today_str = datetime.now().strftime("%Y-%m-%d")
-    report_path = os.path.join(r"D:\코딩\Playground\al_sangmoo_project", f"daily_scan_{today_str}.md")
+    report_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f"daily_scan_{today_str}.md")
     
     md = f"""# 🏛️ 알상무 퀀트 일일 나스닥/코스피 스캔 리포트 ({today_str})
 

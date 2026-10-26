@@ -191,7 +191,7 @@ def run_multi_backtest():
     print(summary_df.to_string(index=False))
     
     # Save Report MD
-    out_md = os.path.join(r"D:\코딩\Playground\al_sangmoo_project", "nasdaq_al_sangmoo_backtest_report.md")
+    out_md = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nasdaq_al_sangmoo_backtest_report.md")
     
     md_text = f"""# 🏛️ 알상무 퀀트 나스닥/코스피 7개년 백테스트 최종 성적표
 

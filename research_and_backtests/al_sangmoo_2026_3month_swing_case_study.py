@@ -139,7 +139,7 @@ def run_3month_swing_case_study():
     print(f"\nTotal 2026 swing setups identified: {len(all_trade_cases)}")
     
     # Save Report
-    out_path = os.path.join(r"D:\코딩\Playground\al_sangmoo_project", "al_sangmoo_2026_3month_swing_case_studies.md")
+    out_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "al_sangmoo_2026_3month_swing_case_studies.md")
     
     # Calculate summary stats
     wins = [c for c in all_trade_cases if c['final_return'] > 0]
