@@ -36,6 +36,7 @@ from al_sangmoo.interfaces.api.routers import (
 )
 from al_sangmoo.domain.risk.portfolio_guardian import default_guardian
 from al_sangmoo.domain.risk.autopilot_trader import default_autopilot
+from al_sangmoo.interfaces.api.eod_feed_keeper import default_eod_feed_keeper
 
 from al_sangmoo.interfaces.api.routers.portfolio import (
     BuyOrder,
@@ -180,18 +181,30 @@ async def lifespan(app: FastAPI):
 
     init_database()
     default_guardian.start()
+    # Re-apply the last dashboard AutoPilot choice (same broker mode only) before the loop starts.
+    try:
+        restored = default_autopilot.restore_enabled_setting()
+        state = "ON" if restored.get("is_enabled") else "STANDBY"
+        print(f"[AutoPilot] start state: {state} ({restored.get('reason')}, broker mode {restored.get('broker_mode')})", flush=True)
+    except Exception as exc:
+        logger.exception("AutoPilot setting restore failed; staying in STANDBY: %s", exc)
     default_autopilot.start()
 
     # Auto-refresh stale dashboard feed in background if older than 6 hours
     try:
         dash_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard_data.json")
         if not os.path.exists(dash_path) or (time.time() - os.path.getmtime(dash_path) > 21600):
-            from al_sangmoo.interfaces.api.routers.scanner import _run_background_scan_pipeline
-            asyncio.create_task(_run_background_scan_pipeline())
+            from al_sangmoo.interfaces.api.routers.scanner import run_scan_if_idle
+            asyncio.create_task(run_scan_if_idle())
     except Exception as exc:
         logger.exception("Lifespan startup scan pipeline failed: %s", exc)
 
+    # Keep the confirmed previous-session feed (AutoPilot entry input) fresh whenever
+    # the server is up outside US regular hours; no fixed-time daily job required.
+    default_eod_feed_keeper.start()
+
     yield
+    default_eod_feed_keeper.stop()
     default_guardian.stop()
     default_autopilot.stop()
 
@@ -209,6 +222,67 @@ ALLOWED_ORIGINS = [
     "http://127.0.0.1:3000"
 ]
 
+# Host names the server answers to. Extra names (e.g. a LAN alias) can be added via
+# AL_SANGMOO_ALLOWED_HOSTS="myquant.internal,other". "testserver" is Starlette's TestClient host.
+DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "testserver")
+STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def allowed_hosts() -> set:
+    extra = os.environ.get("AL_SANGMOO_ALLOWED_HOSTS", "")
+    return set(DEFAULT_ALLOWED_HOSTS) | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+def _host_name(host_header: str) -> str:
+    host = str(host_header or "").strip().lower()
+    if host.startswith("["):
+        return host.split("]")[0] + "]"
+    return host.split(":")[0]
+
+
+def origin_is_trusted(origin: str, host: str = None) -> bool:
+    """Whitelisted origin, or same-origin on a trusted host (a DNS-rebound evil.com is not trusted)."""
+    if origin in ALLOWED_ORIGINS:
+        return True
+    parsed = urlparse(origin)
+    return bool(
+        parsed.scheme in ("http", "https")
+        and parsed.netloc
+        and host
+        and parsed.netloc.lower() == host.lower()
+        and _host_name(host) in allowed_hosts()
+    )
+
+
+class HostOriginGuardMiddleware:
+    """
+    Rejects HTTP requests whose Host is not ours (DNS rebinding) and state-changing
+    requests sent from another site's page (CSRF). Requests without Origin/Host headers
+    (curl, scripts) are not browser cross-site requests and pass through.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        host = headers.get("host")
+        if host is not None and _host_name(host) not in allowed_hosts():
+            await JSONResponse({"detail": "Invalid host header"}, status_code=400)(scope, receive, send)
+            return
+        origin = headers.get("origin")
+        if scope.get("method") in STATE_CHANGING_METHODS and origin is not None and not origin_is_trusted(origin, host):
+            await JSONResponse(
+                {"detail": "다른 사이트에서 보낸 상태 변경 요청은 차단됩니다 (Untrusted Origin)."},
+                status_code=403,
+            )(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -216,6 +290,7 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+app.add_middleware(HostOriginGuardMiddleware)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -359,14 +434,7 @@ async def websocket_live_hub(websocket: WebSocket):
     """Real-time WebSocket connection to broadcast hub with CSWSH protection."""
     origin = websocket.headers.get("origin")
     host = websocket.headers.get("host")
-    is_allowed = False
-    if origin:
-        if origin in ALLOWED_ORIGINS:
-            is_allowed = True
-        else:
-            parsed = urlparse(origin)
-            if parsed.netloc and host and parsed.netloc.lower() == host.lower():
-                is_allowed = True
+    is_allowed = bool(origin) and origin_is_trusted(origin, host)
     if not is_allowed:
         await websocket.close(code=1008, reason="Forbidden Origin")
         return
@@ -375,7 +443,7 @@ async def websocket_live_hub(websocket: WebSocket):
     if not connected:
         return
     try:
-        p_data = get_live_portfolio()
+        p_data = await asyncio.to_thread(get_live_portfolio)
         await websocket.send_json({"type": "connected", "event": "connected", "data": {"portfolio": p_data}})
         while True:
             msg = await websocket.receive_text()

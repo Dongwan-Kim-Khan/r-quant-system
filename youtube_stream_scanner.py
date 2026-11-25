@@ -73,11 +73,11 @@ def fetch_realtime_macro_gauges():
     5. Gold Futures (GC=F) & US Short-term Treasury (^IRX) - Safe-haven & policy rate
     """
     gauges = {
-        "us10y": {"val": 4.69, "delta": "+0.04%p", "status": "HIGH_BURDEN", "label": "미국채 10년물"},
-        "dxy": {"val": 99.5, "delta": "+0.1%", "status": "NEUTRAL", "label": "달러 인덱스(DXY)"},
-        "vix": {"val": 15.8, "delta": "+0.2%", "status": "NORMAL", "label": "VIX 공포지수"},
-        "wti": {"val": 86.2, "delta": "-0.5%", "status": "ELEVATED", "label": "WTI 국제유가"},
-        "gold": {"val": 4620.0, "delta": "+0.3%", "status": "STABLE", "label": "국제 금시세"}
+        "us10y": {"val": 4.69, "delta": "+0.04%p", "status": "HIGH_BURDEN", "label": "미국채 10년물", "live": False},
+        "dxy": {"val": 99.5, "delta": "+0.1%", "status": "NEUTRAL", "label": "달러 인덱스(DXY)", "live": False},
+        "vix": {"val": 15.8, "delta": "+0.2%", "status": "NORMAL", "label": "VIX 공포지수", "live": False},
+        "wti": {"val": 86.2, "delta": "-0.5%", "status": "ELEVATED", "label": "WTI 국제유가", "live": False},
+        "gold": {"val": 4620.0, "delta": "+0.3%", "status": "STABLE", "label": "국제 금시세", "live": False}
     }
     
     try:
@@ -96,6 +96,7 @@ def fetch_realtime_macro_gauges():
                     status = "CRITICAL_BURDEN" if cur_tnx >= 4.50 else ("HIGH_BURDEN" if cur_tnx >= 4.30 else ("BURDEN" if cur_tnx >= 4.10 else "OPTIMAL"))
                     gauges["us10y"] = {
                         "val": round(cur_tnx, 3),
+                        "live": True,
                         "delta": f"{delta:+.2f}%p",
                         "status": status,
                         "label": "미국채 10년물"
@@ -111,6 +112,7 @@ def fetch_realtime_macro_gauges():
                     status = "STRONG_DOLLAR" if cur_dxy >= 105.0 else ("ELEVATED" if cur_dxy >= 103.0 else ("NEUTRAL" if cur_dxy >= 100.0 else "SOFT_DOLLAR"))
                     gauges["dxy"] = {
                         "val": round(cur_dxy, 2),
+                        "live": True,
                         "delta": f"{delta:+.1f}%",
                         "status": status,
                         "label": "달러 인덱스(DXY)"
@@ -126,6 +128,7 @@ def fetch_realtime_macro_gauges():
                     status = "PANIC" if cur_vix >= 25.0 else ("CAUTION" if cur_vix >= 20.0 else ("NORMAL" if cur_vix >= 16.0 else "CALM"))
                     gauges["vix"] = {
                         "val": round(cur_vix, 2),
+                        "live": True,
                         "delta": f"{delta:+.1f}%",
                         "status": status,
                         "label": "VIX 공포지수"
@@ -141,6 +144,7 @@ def fetch_realtime_macro_gauges():
                     status = "INFLATION_SHOCK" if cur_wti >= 85.0 else ("ELEVATED" if cur_wti >= 80.0 else "STABLE")
                     gauges["wti"] = {
                         "val": round(cur_wti, 2),
+                        "live": True,
                         "delta": f"{delta:+.1f}%",
                         "status": status,
                         "label": "WTI 국제유가"
@@ -156,6 +160,7 @@ def fetch_realtime_macro_gauges():
                     status = "HEDGE_DEMAND" if delta >= 1.5 else "STABLE"
                     gauges["gold"] = {
                         "val": round(cur_gold, 1),
+                        "live": True,
                         "delta": f"{delta:+.1f}%",
                         "status": status,
                         "label": "국제 금시세"

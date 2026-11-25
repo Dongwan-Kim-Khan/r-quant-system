@@ -5,7 +5,7 @@ The Al-Sangmoo Quant Trading Platform is an institutional-grade algorithmic swin
 
 - **Presentation / API Layer**: FastAPI (`server.py`, `al_sangmoo/interfaces/api/routers/`), WebSocket Broadcast Hub (`al_sangmoo/api/hub.py`), Frontend Terminal (`frontend/`).
 - **Domain Quant Layer (SSOT)**: Mathematical rolling indicators (`ichimoku.py`), 17-Year Quant Scoring (`scoring.py`), Macro Stance Index 2.0 (`macro.py`), Conviction Ranking (`conviction_engine.py`), Position Sizing & Risk Guardrails (`al_sangmoo/domain/risk/`).
-- **Background Autonomous Daemons**: `PortfolioGuardian` (-4% SL, +15% Trailing TP, 3M RS exit), `AutopilotTrader` (Macro-conditioned autonomous order placement), `Scanner` (Single-flight universe analysis).
+- **Background Autonomous Daemons**: `PortfolioGuardian` (C-2 dual-clock exits: -10% intraday emergency stop, -7% EOD hard stop, +18% ATR trailing stop; QQQ/QLD sleeve alignment), `AutopilotTrader` (previous-EOD signal → next-open satellite entries behind QQQ trend and dual-momentum gates; QQQ/QLD cash proxy parking), `Scanner` (Single-flight universe analysis).
 - **Infrastructure Layer**: Unified Database Persistence (`persistence.py`), Atomic File I/O (`atomic_io.py`), Broker Gateways (`kis_broker.py`, `paper_broker.py`).
 
 ## Feature Inventory
@@ -23,7 +23,7 @@ The Al-Sangmoo Quant Trading Platform is an institutional-grade algorithmic swin
 | 10 | Frontend WebSocket Event Optimization (SYNC-03) | Prevent redundant full HTTP dashboard re-fetch on WS events | M3 | Survey |
 | 11 | Chart Race Condition Protection (SYNC-04) | Guard against stale ticker updates on asynchronous chart fetch | M3 | Survey |
 | 12 | SQLite Concurrency & Test Isolation (DB-01) | Ensure WAL mode transaction atomicity and Windows test cleanup | M4 | Survey |
-| 13 | Hard Stop-Loss SSOT Calibration (QUANT-01) | Align all -3.0% legacy stop-loss references to institutional -4.0% (`0.96`) | M5 | Survey |
+| 13 | Hard Stop-Loss SSOT Calibration (QUANT-01) | Align all -3.0% legacy stop-loss references to institutional -4.0% (`0.96`). **Superseded by C-2** (-7% EOD / -10% intraday; see Quant SSOT Rules) | M5 | Survey |
 | 14 | Deduplication & Dead Code Removal (CLEAN-01) | Deduplicate constants, atomic IO, chart router lines, and research test names | M5 | Survey |
 | 15 | E2E Automated Test Suite & Regression (VERIF-01) | 100% pass across all Phase 5 test suites with zero regression | M6 | Survey |
 
@@ -40,16 +40,27 @@ The Al-Sangmoo Quant Trading Platform is an institutional-grade algorithmic swin
 ## Interface Contracts
 ### Mutating Endpoints Authentication
 - Header: `X-API-Key: <token>` (or optional when `REQUIRE_AUTH=False`, mandatory when configured).
+- State-changing requests from a foreign `Origin` are rejected (403) and requests with an unknown `Host` are rejected (400). Extra host names (e.g. a LAN alias) are allowed via `AL_SANGMOO_ALLOWED_HOSTS`.
 
 ### Order Execution Mutex (`ORDER_MUTEX`)
 - Location: `al_sangmoo.domain.risk.order_guardrail.ORDER_MUTEX`
-- Usage: `async with ORDER_MUTEX:` encompasses pre-trade guardrail checks, broker gateway placement, and SQLite persistence.
+- Usage: `async with ORDER_MUTEX:` encompasses pre-trade guardrail checks, broker gateway placement, and SQLite persistence. Held by the Guardian pass, the Autopilot cycle, and the manual order/sync routes.
 
-### Quant SSOT Rules
-- Hard Stop-Loss: -4.0% (`buy_price * 0.96` / `constants.STOP_LOSS_PCT`)
-- Trailing Take-Profit: +15.0% (`buy_price * 1.15` / `constants.TAKE_PROFIT_PCT`)
-- Capital Allocation: 3-slot integer shares ($7,500 / 10M KRW per slot)
-- Macro Regime: MSI 2.0 is a **risk index** (0-100, higher = more danger) → ACTIVE_BUY (<30), SELECTIVE_BUY (30-50), DEFENSE_HOLD (50-75), CASH_EXIT (>=75). Slot count (3 vs 2) follows SPY ≥ 200 SMA, not inverted MSI.
+### Quant SSOT Rules (C-2 constitution)
+Source of truth: `al_sangmoo/core/constants.py` (rationale: `docs/handoffs/HANDOFF_ANTIGRAVITY_C2_VERDICT.md`).
+
+- **Exits** (`PortfolioGuardian`, dual clock):
+  - Intraday emergency stop: -10.0% (`EMERGENCY_STOP_LOSS_PCT`, `entry * 0.90`), checked during regular hours.
+  - EOD hard stop: -7.0% (`EOD_STOP_LOSS_PCT` = `STOP_LOSS_PCT`, `entry * 0.93`), evaluated on close/last in the 15:50-16:00 ET window (12:50-13:00 ET on half-days).
+  - Trailing stop: arms at +18.0% peak gain (`TAKE_PROFIT_PCT`, `entry * 1.18`); floor = max(Kijun-26, peak - 3.0 x ATR(14)) (`ATR_MULTIPLIER`), uncapped.
+  - Standalone Kijun breakdown exit is disabled (`STANDALONE_KIJUN_EXIT_ENABLED = False`); the +8% partial TP (`PARTIAL_TP_PCT`) is display-only.
+  - Any satellite exit starts a 24h ticker re-entry cooldown and a same-session entry lockout; proceeds re-park into QQQ.
+- **Capital Allocation**: slot weights are NAV fractions bought in integer shares. Bull: 34/33/33 (`SLOT_WEIGHTS_BULL`, max 3 slots); bear: 25/25 (`SLOT_WEIGHTS_BEAR`, max 2 slots). $7,500 (10M KRW, `DEFAULT_BASE_ACCOUNT_USD`) is the baseline initial capital, not a per-slot amount.
+- **Pre-trade Caps**: single-asset cap = slot target + 5% buffer (bull 39/38/38%, bear 30/30%); QQQ up to 100% and QLD / leverage mode up to 150% of NAV. A caller-supplied cap can only tighten these.
+- **Regime**: bull (3 slots) when SPY ≥ 200-day SMA; if SPY data is unavailable, bull only when MSI < 50.
+- **Satellite Entry** (`AutopilotTrader`): only the previous NYSE session's confirmed EOD signal, entered 09:30-10:00 ET once per trading day (NYSE holidays per `market_time.us_market_holidays`). Gates: QQQ ≥ 20-day SMA (trend), ticker Composite RS > QQQ Composite RS (dual momentum; Composite RS = 0.40·RS21 + 0.35·RS63 + 0.25·RS126), price ≥ Kijun-26, conviction or bull score ≥ 60 (or sizing-eligible), not in cooldown.
+- **Cash Proxy**: idle NAV is parked in QQQ (1.0x core); a QLD mix up to 1.5x gross is allowed only while SPY ≥ SMA200 and VIX < 20, otherwise the sleeve returns to 1.0x immediately.
+- **Macro (MSI 2.0)**: a **risk index** (0-100, higher = more danger) → ACTIVE_BUY (<30), SELECTIVE_BUY (30-50), DEFENSE_HOLD (50-75), CASH_EXIT (>=75). MSI feeds conviction (100 - MSI), macro tailwind sectors and the regime fallback; under C-2 it does **not** gate pre-trade entries (the CASH_EXIT buy block was removed by design).
 
 ## Code Layout
 - `server.py`: FastAPI application entry point, lifespan, middleware, WebSocket route.

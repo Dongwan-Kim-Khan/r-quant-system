@@ -2,7 +2,7 @@
 Tests for API visibility and error contracts specified in HANDOFF_ANTIGRAVITY_API_VISIBILITY_AND_ERRORS.md.
 Validates:
 1. Reconcile failure returns 502 with detail and report
-2. GET /api/portfolio?reconcile=true returns 200 with root holdings and reconcile status
+2. GET /api/portfolio?reconcile=true is a pure read (never runs check_sync); POST /api/portfolio/sync reconciles
 3. Global 500 handler contract
 4. /api/health behavior (no KIS network call, 503 on missing feed)
 5. Dashboard feed error fields (portfolio_error, universe_sectors_error, execution_logs_error)
@@ -59,22 +59,17 @@ def test_reconcile_success_returns_200(client):
         assert body.get("status") == "success"
 
 
-def test_portfolio_reconcile_true_error_returns_200_with_reconcile_key(client):
-    """GET /api/portfolio?reconcile=true when check_sync fails must return 200 with reconcile.status = error."""
-    err_report = {
-        "status": "error",
-        "message": "Broker balance inquiry failed: timeout"
-    }
+def test_portfolio_reconcile_true_get_never_mutates(client):
+    """GET /api/portfolio?reconcile=true must not run check_sync (ledger writes need POST + auth + ORDER_MUTEX)."""
     with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
-         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=err_report):
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync") as mock_sync:
         res = client.get("/api/portfolio?reconcile=true")
         assert res.status_code == 200
         body = res.json()
         assert "holdings" in body
         assert "total_equity_usd" in body
-        assert "reconcile" in body
-        assert body["reconcile"]["status"] == "error"
-        assert body["reconcile"]["message"] == "Broker balance inquiry failed: timeout"
+        assert body["reconcile"]["status"] == "skipped"
+        mock_sync.assert_not_called()
 
 
 def test_portfolio_reconcile_false_has_no_reconcile_key(client):
@@ -86,27 +81,17 @@ def test_portfolio_reconcile_false_has_no_reconcile_key(client):
     assert "reconcile" not in body
 
 
-def test_portfolio_reconcile_skipped_when_unconfigured(client):
-    """GET /api/portfolio?reconcile=true when broker unconfigured returns skipped."""
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=False):
-        res = client.get("/api/portfolio?reconcile=true")
+def test_portfolio_sync_skipped_when_unconfigured(client):
+    """POST /api/portfolio/sync when broker unconfigured returns skipped without running check_sync."""
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=False), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync") as mock_sync:
+        res = client.post("/api/portfolio/sync")
         assert res.status_code == 200
         body = res.json()
-        assert "reconcile" in body
-        assert body["reconcile"]["status"] == "skipped"
-        assert body["reconcile"]["message"] == "브로커 미설정"
-
-
-def test_portfolio_reconcile_exception_handled_gracefully(client):
-    """GET /api/portfolio?reconcile=true when check_sync raises must return 200 with error."""
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
-         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", side_effect=RuntimeError("Reconciliation crash")):
-        res = client.get("/api/portfolio?reconcile=true")
-        assert res.status_code == 200
-        body = res.json()
-        assert "holdings" in body
-        assert body["reconcile"]["status"] == "error"
-        assert body["reconcile"]["message"] == "대조 중 오류"
+        assert body["status"] == "skipped"
+        assert body["report"]["message"] == "브로커 미설정"
+        assert "portfolio" in body
+        mock_sync.assert_not_called()
 
 
 def test_global_500_handler_returns_standard_contract():
@@ -220,10 +205,20 @@ def test_dashboard_portfolio_error_does_not_block_execution_logs(client):
 
 
 def test_websocket_origin_allowed_same_host(client):
-    """WebSocket accepts connection when Origin host matches request Host header."""
-    with client.websocket_connect("/ws", headers={"Origin": "http://myquant.internal:8000", "Host": "myquant.internal:8000"}) as ws:
-        msg = ws.receive_json()
-        assert msg.get("type") == "connected"
+    """WebSocket accepts a same-origin connection on a host listed in AL_SANGMOO_ALLOWED_HOSTS."""
+    with patch.dict(os.environ, {"AL_SANGMOO_ALLOWED_HOSTS": "myquant.internal"}):
+        with client.websocket_connect("/ws", headers={"Origin": "http://myquant.internal:8000", "Host": "myquant.internal:8000"}) as ws:
+            msg = ws.receive_json()
+            assert msg.get("type") == "connected"
+
+
+def test_websocket_same_origin_on_untrusted_host_rejected(client):
+    """DNS rebinding: Origin == Host on an attacker host must not be accepted."""
+    from starlette.websockets import WebSocketDisconnect
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        with client.websocket_connect("/ws", headers={"Origin": "http://evil.com:8000", "Host": "evil.com:8000"}):
+            pass
+    assert excinfo.value.code == 1008
 
 
 def test_websocket_origin_forbidden_mismatched(client):
@@ -243,7 +238,8 @@ def test_portfolio_sync_failure_returns_502(client):
         "message": "sync failed",
         "discrepancies": []
     }
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=err_report):
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=err_report):
         res = client.post("/api/portfolio/sync")
         assert res.status_code == 502
         body = res.json()
@@ -256,7 +252,8 @@ def test_portfolio_sync_failure_returns_502(client):
 def test_portfolio_sync_missing_message_returns_default_detail(client):
     """check_sync returning status: error without message must produce 502 with default '대조 실패' detail."""
     err_report = {"status": "error"}
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=err_report):
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=err_report):
         res = client.post("/api/portfolio/sync")
         assert res.status_code == 502
         body = res.json()
@@ -268,7 +265,8 @@ def test_portfolio_sync_missing_message_returns_default_detail(client):
 
 def test_portfolio_sync_non_dict_returns_502(client):
     """check_sync returning non-dict (e.g. None) must produce 502, not 200 success."""
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=None):
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=None):
         res = client.post("/api/portfolio/sync")
         assert res.status_code == 502
         body = res.json()
@@ -285,7 +283,8 @@ def test_portfolio_sync_success_returns_200(client):
         "message": "sync ok",
         "discrepancies": []
     }
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=ok_report):
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", return_value=ok_report):
         res = client.post("/api/portfolio/sync")
         assert res.status_code == 200
         body = res.json()
@@ -367,7 +366,8 @@ def test_dashboard_macro_error_when_gauges_not_dict(client):
 
 def test_portfolio_sync_unhandled_exception_returns_500(client):
     """When check_sync raises unhandled exception, global 500 handler returns standard error."""
-    with patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", side_effect=RuntimeError("unexpected crash")):
+    with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=True), \
+         patch("al_sangmoo.interfaces.api.routers.portfolio.check_sync", side_effect=RuntimeError("unexpected crash")):
         res = client.post("/api/portfolio/sync")
         assert res.status_code == 500
         body = res.json()

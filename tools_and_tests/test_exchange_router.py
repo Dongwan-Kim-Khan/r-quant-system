@@ -21,10 +21,9 @@ def tearDownModule():
         _TEMP_DIR.cleanup()
     except Exception:
         pass
-    if _PREV_DB_PATH is None:
-        os.environ.pop("AL_SANGMOO_DB_PATH", None)
-    else:
+    if _PREV_DB_PATH is not None and os.path.exists(_PREV_DB_PATH):
         os.environ["AL_SANGMOO_DB_PATH"] = _PREV_DB_PATH
+
 
 
 from al_sangmoo.domain.risk.exchange_router import (
@@ -80,7 +79,12 @@ class TestExchangeRouter(unittest.TestCase):
 class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from al_sangmoo.domain.risk import exit_cooldown
+        from al_sangmoo.infrastructure.persistence import get_connection, init_database
         exit_cooldown.clear()
+        # Pending manual orders leave durable intents; start every test without them.
+        init_database()
+        with get_connection() as conn:
+            conn.execute("DELETE FROM satellite_order_intents")
 
     @patch("al_sangmoo.interfaces.api.routers.portfolio.add_portfolio_buy", return_value=1)
     @patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker")
@@ -103,7 +107,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=1,
             price=300.0,
             order_type="00",
-            exchange="NYSE"
+            exchange="NYSE",
+            client_order_id=ANY,
         )
 
         # 2. Omitted exchange for AMEX stock -> resolves to AMEX
@@ -115,7 +120,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=10,
             price=95.0,
             order_type="00",
-            exchange="AMEX"
+            exchange="AMEX",
+            client_order_id=ANY,
         )
 
         # 3. Omitted exchange for NASD stock -> resolves to NASD
@@ -127,7 +133,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=5,
             price=120.0,
             order_type="00",
-            exchange="NASD"
+            exchange="NASD",
+            client_order_id=ANY,
         )
 
         # 4. Invalid exchange specified -> resolves to correct exchange
@@ -139,10 +146,15 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=2,
             price=130.0,
             order_type="00",
-            exchange="NYSE"
+            exchange="NYSE",
+            client_order_id=ANY,
         )
 
         # 5. Explicit valid exchange -> respected
+        # (The first DELL buy is still pending and holds a durable intent that blocks a
+        # duplicate; release it so this step tests routing only.)
+        from al_sangmoo.infrastructure.persistence import clear_satellite_order_intent
+        clear_satellite_order_intent("DELL", "BUY")
         order_explicit = BuyOrder(ticker="DELL", buy_price=130.0, quantity=2.0, exchange="NYSE")
         res = await buy_stock(order_explicit)
         mock_broker.place_order.assert_called_with(
@@ -151,7 +163,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=2,
             price=130.0,
             order_type="00",
-            exchange="NYSE"
+            exchange="NYSE",
+            client_order_id=ANY,
         )
 
     @patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker")
@@ -179,7 +192,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=10,
             price=110.0,
             order_type="00",
-            exchange="NYSE"
+            exchange="NYSE",
+            client_order_id=ANY,
         )
 
         # 2. Sell SPY using holding ovrs_excg_cd "AMEX"
@@ -191,7 +205,8 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=5,
             price=550.0,
             order_type="00",
-            exchange="AMEX"
+            exchange="AMEX",
+            client_order_id=ANY,
         )
 
         # 3. Sell CAT missing exchange in holding -> resolves via resolve_order_exchange to "NYSE"
@@ -203,14 +218,20 @@ class TestPortfolioApiExchangeResolution(unittest.IsolatedAsyncioTestCase):
             qty=2,
             price=350.0,
             order_type="00",
-            exchange="NYSE"
+            exchange="NYSE",
+            client_order_id=ANY,
         )
 
 
 class TestGuardianAndAutopilotExchangeResolution(unittest.TestCase):
     def setUp(self):
         from al_sangmoo.domain.risk import exit_cooldown
+        from al_sangmoo.infrastructure.persistence import get_connection, init_database
         exit_cooldown.clear()
+        # Pending manual orders leave durable intents; start every test without them.
+        init_database()
+        with get_connection() as conn:
+            conn.execute("DELETE FROM satellite_order_intents")
 
     @patch("al_sangmoo.domain.risk.portfolio_guardian.fetch_trailing_snapshot", return_value={"kijun_26": 100.0, "atr_14": 2.0})
     @patch("al_sangmoo.domain.risk.portfolio_guardian.record_portfolio_sell", return_value=True)

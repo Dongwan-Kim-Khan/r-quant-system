@@ -15,7 +15,7 @@ from al_sangmoo.infrastructure.persistence import (
     init_database,
 )
 from al_sangmoo.infrastructure.atomic_io import atomic_save_json, atomic_read_json
-from al_sangmoo.core.market_time import now_us_eastern
+from al_sangmoo.core.market_time import latest_completed_us_session, now_us_eastern
 
 # Windows encoding fix
 if sys.platform.startswith('win'):
@@ -141,14 +141,10 @@ def derive_signal_provenance(
             row for row in source_rows
             if row["bar_date"] == source_session
         ]
-    minute = clock.hour * 60 + clock.minute
-    current_date = clock.date().isoformat()
-    if source_session and source_session < current_date:
-        clock_confirms_close = True
-    elif source_session and source_session == current_date and minute >= (16 * 60 + 15):
-        clock_confirms_close = True
-    else:
-        clock_confirms_close = False
+    # Confirmed only when the bars are exactly the latest completed NYSE session: an older
+    # session means a missed day (stale source), a newer/today-before-close one is partial.
+    expected_session = latest_completed_us_session(clock).isoformat()
+    clock_confirms_close = bool(source_session) and source_session == expected_session
     is_confirmed = bool(source_rows and source_session and clock_confirms_close)
     canonical = json.dumps(
         sorted(source_rows, key=lambda row: row["ticker"]),
@@ -446,21 +442,16 @@ def build_dashboard_data(output_file=None, charts_dir=None):
     if live_gauges and isinstance(live_gauges, dict):
         macro_info["macro_gauges"] = live_gauges
         try:
-            from al_sangmoo.domain.quant.macro import evaluate_macro_stance
-            current_climate = macro_info.get("macro_climate") or {}
-            breakdown = current_climate.get("msi_breakdown") or {}
-            if breakdown:
-                live_climate = evaluate_macro_stance(
-                    gauges=live_gauges,
-                    defense_count=int(breakdown.get("def_count", 0)),
-                    buy_count=int(breakdown.get("buy_count", 0)),
-                    matched_shocks=current_climate.get("external_shocks") or ["금리 경로 및 통화정책 영향권"],
-                    title=macro_info.get("title", "")
-                )
-                if live_climate and isinstance(live_climate, dict):
-                    macro_info["macro_climate"] = live_climate
-                    macro_info["msi_score"] = live_climate.get("msi_score")
-                    macro_info["msi_stance"] = live_climate.get("macro_stance")
+            from al_sangmoo.domain.quant.macro import reevaluate_macro_climate
+            live_climate = reevaluate_macro_climate(
+                macro_info.get("macro_climate"),
+                live_gauges,
+                title=macro_info.get("title", ""),
+            )
+            if live_climate:
+                macro_info["macro_climate"] = live_climate
+                macro_info["msi_score"] = live_climate.get("msi_score")
+                macro_info["msi_stance"] = live_climate.get("macro_stance")
         except Exception:
             pass
 
@@ -581,6 +572,8 @@ def build_dashboard_data(output_file=None, charts_dir=None):
         vix=vix_val,
     )
     macro_info["leverage"] = leverage
+    # Real SPY vs SMA200 series for the terminal's regime chart (it draws nothing without it).
+    macro_info["spy_history"] = spy_snap.get("spy_history") or []
 
     # QQQ Composite RS dual-momentum benchmark & 20MA Trend Gate
     qqq_crs = None

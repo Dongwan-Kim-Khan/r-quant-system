@@ -17,6 +17,7 @@ C1-M2 critical patch:
                               concurrently (shared mutex + authority token).
 """
 
+import logging
 import threading
 import time
 from functools import wraps
@@ -30,6 +31,8 @@ from al_sangmoo.core.constants import (
     MAX_SLOTS_BEAR,
     MAX_SLOTS_BULL,
 )
+
+logger = logging.getLogger(__name__)
 
 PROXY_TICKERS = (CASH_PROXY_TICKER, LEVERAGE_TICKER)
 
@@ -60,16 +63,27 @@ def is_proxy_ticker(ticker: str) -> bool:
 
 
 def satellite_holdings(holdings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Non-proxy (leadership) positions only."""
+    """Non-proxy (leadership) positions only, excluding sold/closed lots."""
     out = []
     for h in holdings or []:
-        if not is_proxy_ticker(str(h.get("ticker") or "")):
-            out.append(h)
+        ticker = str(h.get("ticker") or "").strip()
+        if not ticker or is_proxy_ticker(ticker):
+            continue
+        if str(h.get("status", "HOLDING")).upper() in ("SOLD", "CLOSED"):
+            continue
+        if h.get("quantity") is not None and float(h.get("quantity") or 0.0) <= 0.0:
+            continue
+        out.append(h)
     return out
 
 
 def proxy_holdings(holdings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [h for h in (holdings or []) if is_proxy_ticker(str(h.get("ticker") or ""))]
+    return [
+        h for h in (holdings or [])
+        if is_proxy_ticker(str(h.get("ticker") or ""))
+        and str(h.get("status", "HOLDING")).upper() not in ("SOLD", "CLOSED")
+        and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
+    ]
 
 
 def idle_nav_usd(
@@ -102,6 +116,8 @@ def holdings_mark_usd(holdings: List[Dict[str, Any]]) -> float:
     total = 0.0
     for h in holdings or []:
         if not isinstance(h, dict):
+            continue
+        if str(h.get("status", "HOLDING")).upper() in ("SOLD", "CLOSED"):
             continue
         qty = float(h.get("quantity") or 0.0)
         px = float(h.get("current_price") or h.get("buy_price") or 0.0)
@@ -140,10 +156,8 @@ def reconcile_overseas_nav(
 
     eq = _krw_to_usd(eq)
     stock = _krw_to_usd(stock)
-
-    if cash_v > 10000 and (h == 0 or cash_v > 10 * h):
-        cash_v = cash_v / fx
-
+    # `cash` is USD by contract (KIS foreign-currency fields; the KRW deposit is converted
+    # at the broker boundary), so it is never re-guessed from its size here.
 
     implied = h + cash_v
     if h > 1.0:
@@ -166,6 +180,12 @@ def reconcile_overseas_nav(
         eq = cash_v
         stock = 0.0
         source = "HOLDINGS" if eq > 0 else "LOCAL"
+    elif stock <= 1.0 and cash_v > 0 and (eq / cash_v > NAV_DIVERGENCE_MAX or cash_v / eq > NAV_DIVERGENCE_MAX):
+        # All-cash account (no lots, no broker stock value): NAV is the USD cash. A broker
+        # equity far off it is a KRW or whole-account figure.
+        eq = cash_v
+        stock = 0.0
+        source = "HOLDINGS"
 
     return {
         "total_equity_usd": round(eq, 2),
@@ -370,6 +390,8 @@ def _holding_qty(holdings: List[Dict[str, Any]], ticker: str) -> float:
     total = 0.0
     for h in holdings or []:
         if str(h.get("ticker") or "").upper() == t:
+            if str(h.get("status", "HOLDING")).upper() in ("SOLD", "CLOSED"):
+                continue
             total += float(h.get("quantity") or 0.0)
     return total
 
@@ -538,16 +560,208 @@ def resolve_leverage_overlay(
     }
 
 
+# --- Session leverage decision (once per session, at the open) ------------------------
+# Live used to re-evaluate the overlay from intraday quotes, which flipped QLD in and out
+# as VIX hovered around LEVERAGE_VIX_MAX (2026-10-23: ~25 round trips; 10/30-11/03: a
+# buy-at-open / sell-in-the-afternoon round trip a day). Rules now:
+#   - one decision per US session, shared by Guardian and Autopilot; later intraday
+#     moves do not change it,
+#   - SPY vs SMA200 uses the previous trading day's close (as in the C-2 backtest),
+#   - VIX uses the session's opening print, the first same-day value the data feed has
+#     (no pre-market VIX). Until it prints the last mode is held; if it has not printed
+#     by VIX_OPEN_FALLBACK_ET the previous close is used instead,
+#   - a missing input keeps the last decided mode (retried on the next call),
+#   - the mode is persisted (leverage_overlay_mode) and off-sessions are logged with their
+#     inputs (leverage_deleverage_sessions), so a restart reproduces the same decision.
+VIX_OPEN_FALLBACK_ET = (9, 45)
+_LEVERAGE_LOCK = threading.Lock()
+_LEVERAGE_STATE: Dict[str, Any] = {"mode": None, "session": None, "session_mode": None}
+_VIX_CLOSE_CACHE: Dict[str, Optional[float]] = {}
+_VIX_OPEN_CACHE: Dict[str, float] = {}
+_SIZING_EQUITY: Dict[str, float] = {}
+
+
+def reset_leverage_latch() -> None:
+    """Clear the in-process caches (persisted state lives in the database)."""
+    with _LEVERAGE_LOCK:
+        _LEVERAGE_STATE.update(mode=None, session=None, session_mode=None)
+        _VIX_CLOSE_CACHE.clear()
+        _VIX_OPEN_CACHE.clear()
+        _SIZING_EQUITY.clear()
+
+
+def _persisted_off(session_date: str) -> bool:
+    try:
+        from al_sangmoo.infrastructure.persistence import has_leverage_deleverage
+        return has_leverage_deleverage(session_date)
+    except Exception as exc:
+        logger.warning(f"[Leverage] could not read persisted off-session: {exc}")
+        return False
+
+
+def _persist_leverage(session_date: str, mode: bool, reason: str) -> None:
+    try:
+        from al_sangmoo.infrastructure.persistence import record_leverage_deleverage, save_leverage_mode
+        if not mode:
+            record_leverage_deleverage(session_date, reason=reason)
+        save_leverage_mode(mode)
+    except Exception as exc:
+        logger.error(f"[Leverage] could not persist leverage state: {exc}")
+
+
+def resolve_session_leverage_mode(
+    spy_close: Optional[float],
+    spy_sma200: Optional[float],
+    vix: Optional[float],
+    session_date: str,
+    vix_source: str = "open",
+) -> bool:
+    """Once-per-session overlay decision (SPY trend from the prior close, VIX per vix_source)."""
+    with _LEVERAGE_LOCK:
+        if _LEVERAGE_STATE["session"] == session_date:
+            return bool(_LEVERAGE_STATE["session_mode"])
+        if _persisted_off(session_date):
+            _LEVERAGE_STATE.update(session=session_date, session_mode=False, mode=False)
+            return False
+        overlay = resolve_leverage_overlay(spy_close, spy_sma200, vix)
+        if overlay["spy_above_sma200"] is None or overlay["vix_below_20"] is None:
+            if _LEVERAGE_STATE["mode"] is None:
+                try:
+                    from al_sangmoo.infrastructure.persistence import load_leverage_mode
+                    _LEVERAGE_STATE["mode"] = load_leverage_mode()
+                except Exception:
+                    pass
+            return bool(_LEVERAGE_STATE["mode"])
+        mode = bool(overlay["leverage_mode"])
+        _persist_leverage(
+            session_date,
+            mode,
+            reason=f"{vix_source} VIX={overlay.get('vix')} SPY_ABOVE_SMA200={overlay.get('spy_above_sma200')}",
+        )
+        _LEVERAGE_STATE.update(session=session_date, session_mode=mode, mode=mode)
+        return mode
+
+
+def _vix_close_on_or_before(ref_day: str) -> Optional[float]:
+    if ref_day in _VIX_CLOSE_CACHE:
+        return _VIX_CLOSE_CACHE[ref_day]
+    try:
+        import yfinance as yf
+        hist = yf.Ticker("^VIX").history(period="1mo")
+        closes = [
+            (idx.strftime("%Y-%m-%d"), float(v))
+            for idx, v in hist["Close"].items()
+            if idx.strftime("%Y-%m-%d") <= ref_day and v == v and float(v) > 0
+        ] if hist is not None and not hist.empty else []
+        val = closes[-1][1] if closes else None
+    except Exception:
+        val = None
+    if val is not None:
+        _VIX_CLOSE_CACHE[ref_day] = val
+    return val
+
+
+def _vix_open_on(session_date: str) -> Optional[float]:
+    """VIX opening print for session_date (first 1-minute bar of that day), if it exists yet."""
+    if session_date in _VIX_OPEN_CACHE:
+        return _VIX_OPEN_CACHE[session_date]
+    try:
+        import yfinance as yf
+        hist = yf.Ticker("^VIX").history(period="5d", interval="1m")
+        if hist is None or hist.empty:
+            return None
+        idx = hist.index.tz_convert("America/New_York") if hist.index.tz is not None else hist.index
+        day = hist[[d.strftime("%Y-%m-%d") == session_date for d in idx]]
+        if day.empty:
+            return None
+        first = day.iloc[0]
+        val = float(first.get("Open") or 0.0)
+        if not val > 0:
+            val = float(first.get("Close") or 0.0)
+        if not val > 0:
+            return None
+    except Exception:
+        return None
+    _VIX_OPEN_CACHE[session_date] = val
+    return val
+
+
+def prior_close_leverage_inputs(
+    session_date: str, include_vix: bool = True
+) -> Tuple[Optional[float], Optional[float], Optional[float], str]:
+    """(SPY close, SPY SMA200, VIX close, reference day) for the trading day before session_date."""
+    from datetime import date as _date
+    from al_sangmoo.core.market_time import previous_us_trading_day
+    from al_sangmoo.domain.quant.macro import fetch_spy_trend_regime
+    ref_day = previous_us_trading_day(_date.fromisoformat(session_date)).isoformat()
+    try:
+        history = (fetch_spy_trend_regime() or {}).get("spy_history") or []
+    except Exception:
+        history = []
+    rows = [r for r in history if str(r.get("date")) <= ref_day and r.get("close") and r.get("sma200")]
+    spy_close, spy_sma200 = (rows[-1]["close"], rows[-1]["sma200"]) if rows else (None, None)
+    return spy_close, spy_sma200, (_vix_close_on_or_before(ref_day) if include_vix else None), ref_day
+
+
+def current_leverage_mode(now: Optional[Any] = None) -> bool:
+    """Shared Guardian/Autopilot leverage decision for the current US session."""
+    from al_sangmoo.core.market_time import now_us_eastern, us_equity_session_date
+    session = us_equity_session_date(now)
+    with _LEVERAGE_LOCK:
+        if _LEVERAGE_STATE["session"] == session:
+            return bool(_LEVERAGE_STATE["session_mode"])
+    spy_close, spy_sma200, _, ref_day = prior_close_leverage_inputs(session, include_vix=False)
+    vix, source = _vix_open_on(session), "open"
+    if vix is None:
+        now_ny = now_us_eastern(now)
+        if now_ny.strftime("%Y-%m-%d") != session or (now_ny.hour, now_ny.minute) >= VIX_OPEN_FALLBACK_ET:
+            vix, source = _vix_close_on_or_before(ref_day), "prior-close (no open print)"
+    return resolve_session_leverage_mode(spy_close, spy_sma200, vix, session, vix_source=source)
+
+
+# --- Session sizing equity ---------------------------------------------------------------
+# KIS paper keeps a filled buy's cost inside sll_ruse_psbl_amt for a while, so cash (and
+# equity = holdings + cash) reads high right after a proxy buy. Sizing from that inflated
+# equity chained QLD top-ups on 2026-11-05 (25 -> 37 -> 43 -> 47 shares against a target
+# of ~26). Proxy targets are therefore sized from the equity seen at the session's first
+# plan; satellite moves still change the idle sleeve, since idle = equity - satellites.
+def session_sizing_equity(equity_usd: float, now: Optional[Any] = None) -> float:
+    """Equity anchored at the first cash-proxy plan of the current US session (persisted)."""
+    from al_sangmoo.core.market_time import us_equity_session_date
+    equity = float(equity_usd or 0.0)
+    if equity <= 0:
+        return equity
+    session = us_equity_session_date(now)
+    with _LEVERAGE_LOCK:
+        if session in _SIZING_EQUITY:
+            return _SIZING_EQUITY[session]
+        try:
+            from al_sangmoo.infrastructure.persistence import record_proxy_sizing_equity
+            anchored = record_proxy_sizing_equity(session, equity)
+        except Exception as exc:
+            logger.error(f"[CashProxy] could not persist sizing equity: {exc}")
+            anchored = equity
+        _SIZING_EQUITY.clear()
+        _SIZING_EQUITY[session] = anchored
+        return anchored
+
+
 class CashProxySleeve:
     """
     Stateful guard tracking the last proxy buy per ticker. Enforces the sell
     cooldown and single-authority ownership between Guardian and Autopilot.
     """
 
-    def __init__(self, cooldown_sec: float = PROXY_SELL_COOLDOWN_SEC):
+    def __init__(
+        self,
+        cooldown_sec: float = PROXY_SELL_COOLDOWN_SEC,
+        authority_ttl_sec: float = 1800.0,
+    ):
         self._cooldown_sec = float(cooldown_sec)
+        self._authority_ttl_sec = float(authority_ttl_sec)
         self._last_buy_ts: Dict[str, float] = {}
         self._authority_owner: Optional[str] = None
+        self._authority_acquired_at: float = 0.0
         self._lock = threading.Lock()
 
     def record_buy(self, ticker: str, ts: Optional[float] = None) -> None:
@@ -615,11 +829,24 @@ class CashProxySleeve:
 
         return {"action": "SELL", "qty": qty, "reason": "FUND_SATELLITE_ENTRY"}
 
-    def acquire_authority(self, owner: str) -> bool:
+    def _expire_stale_authority_unlocked(self, now_ts: float) -> None:
+        if (
+            self._authority_owner is not None
+            and self._authority_acquired_at > 0.0
+            and self._authority_ttl_sec > 0.0
+            and (now_ts - self._authority_acquired_at) >= self._authority_ttl_sec
+        ):
+            self._authority_owner = None
+            self._authority_acquired_at = 0.0
+
+    def acquire_authority(self, owner: str, now: Optional[float] = None) -> bool:
         """Claim exclusive proxy-order authority for ``owner``."""
+        now_ts = float(now if now is not None else time.time())
         with self._lock:
+            self._expire_stale_authority_unlocked(now_ts)
             if self._authority_owner in (None, owner):
                 self._authority_owner = owner
+                self._authority_acquired_at = now_ts
                 return True
             return False
 
@@ -628,9 +855,12 @@ class CashProxySleeve:
         with self._lock:
             if self._authority_owner == owner:
                 self._authority_owner = None
+                self._authority_acquired_at = 0.0
 
-    def authority_owner(self) -> Optional[str]:
+    def authority_owner(self, now: Optional[float] = None) -> Optional[str]:
+        now_ts = float(now if now is not None else time.time())
         with self._lock:
+            self._expire_stale_authority_unlocked(now_ts)
             return self._authority_owner
 
     def reset(self) -> None:
@@ -638,6 +868,49 @@ class CashProxySleeve:
         with self._lock:
             self._last_buy_ts.clear()
             self._authority_owner = None
+            self._authority_acquired_at = 0.0
 
 
 default_cash_proxy_sleeve = CashProxySleeve()
+
+
+def satellite_entry_blocker(now: Optional[float] = None) -> Optional[str]:
+    """
+    Why a satellite entry is in progress, or None:
+      - "AUTOPILOT_AUTHORITY": Autopilot holds the sleeve while freeing proxy cash,
+      - "PROXY_FREE_CASH_SELL": a proxy sell for the entry awaits reconciliation,
+      - "SATELLITE_BUY_PENDING": a submitted satellite BUY awaits fill/reconciliation.
+    """
+    if default_cash_proxy_sleeve.authority_owner(now=now) == "AUTOPILOT_ENTRY":
+        return "AUTOPILOT_AUTHORITY"
+    try:
+        from al_sangmoo.infrastructure.persistence import (
+            get_proxy_order_intents,
+            get_satellite_order_intents,
+        )
+
+        for intent in get_proxy_order_intents():
+            if (
+                str(intent.get("side") or "").upper() == "SELL"
+                and str(intent.get("owner") or "").upper() == "AUTOPILOT_FREE_CASH"
+            ):
+                return "PROXY_FREE_CASH_SELL"
+        for intent in get_satellite_order_intents():
+            if str(intent.get("side") or "").upper() == "BUY":
+                return "SATELLITE_BUY_PENDING"
+    except Exception:
+        pass
+    return None
+
+
+def is_satellite_entry_in_progress(now: Optional[float] = None) -> bool:
+    """
+    True when Autopilot is actively freeing proxy cash for a satellite entry,
+    waiting for a reconciled proxy-sell to convert into a satellite buy, or
+    waiting for a submitted satellite BUY order to fill and reconcile.
+
+    While this returns True, neither Guardian nor Autopilot may re-park cash
+    back into the QQQ/QLD proxy sleeve.
+    """
+    return satellite_entry_blocker(now=now) is not None
+

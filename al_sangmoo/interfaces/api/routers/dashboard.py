@@ -1,5 +1,6 @@
 import os
 import json
+import asyncio
 import logging
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
@@ -26,7 +27,11 @@ def get_live_macro_gauges():
     try:
         import youtube_stream_scanner
         gauges = youtube_stream_scanner.fetch_realtime_macro_gauges()
-        if gauges and isinstance(gauges, dict):
+        # All-placeholder gauges (fetch failed) are not market data: keep the last real
+        # snapshot (or report an error) instead of caching and showing them as live.
+        if gauges and isinstance(gauges, dict) and any(
+            isinstance(g, dict) and g.get("live") is not False for g in gauges.values()
+        ):
             CACHED_MACRO_GAUGES = gauges
             LAST_MACRO_TIME = now
             return CACHED_MACRO_GAUGES
@@ -52,7 +57,7 @@ def load_feed_cache():
 
 
 @router.get("/api/execution-logs")
-async def get_dashboard_execution_logs(limit: int = 50):
+def get_dashboard_execution_logs(limit: int = 50):
     """Lightweight real-time audit feed used while WebSocket mode is active."""
     from al_sangmoo.infrastructure.persistence import get_execution_logs
 
@@ -62,7 +67,12 @@ async def get_dashboard_execution_logs(limit: int = 50):
 
 @router.get("/api/dashboard")
 async def get_dashboard_data():
-    """Returns the full executive dashboard data payload enriched with real-time portfolio & macro in < 1ms."""
+    """Returns the full executive dashboard data payload enriched with real-time portfolio & macro."""
+    # The macro gauge refresh calls yfinance and the ledger reads hit SQLite: keep both off the event loop.
+    return await asyncio.to_thread(_build_dashboard_payload)
+
+
+def _build_dashboard_payload():
     feed = get_feed_cache()
     if not feed:
         if os.path.exists(DASHBOARD_JSON):
@@ -98,21 +108,16 @@ async def get_dashboard_data():
             macro_obj["macro_gauges"] = live_gauges
 
             # Dynamically re-evaluate live MSI score & headline using real-time market gauges
-            from al_sangmoo.domain.quant.macro import evaluate_macro_stance
-            current_climate = macro_obj.get("macro_climate") or {}
-            breakdown = current_climate.get("msi_breakdown") or {}
-            if breakdown:
-                live_climate = evaluate_macro_stance(
-                    gauges=live_gauges,
-                    defense_count=int(breakdown.get("def_count", 0)),
-                    buy_count=int(breakdown.get("buy_count", 0)),
-                    matched_shocks=current_climate.get("external_shocks") or ["금리 경로 및 통화정책 영향권"],
-                    title=macro_obj.get("title", "")
-                )
-                if live_climate and isinstance(live_climate, dict):
-                    macro_obj["macro_climate"] = live_climate
-                    macro_obj["msi_score"] = live_climate.get("msi_score")
-                    macro_obj["msi_stance"] = live_climate.get("macro_stance")
+            from al_sangmoo.domain.quant.macro import reevaluate_macro_climate
+            live_climate = reevaluate_macro_climate(
+                macro_obj.get("macro_climate"),
+                live_gauges,
+                title=macro_obj.get("title", ""),
+            )
+            if live_climate:
+                macro_obj["macro_climate"] = live_climate
+                macro_obj["msi_score"] = live_climate.get("msi_score")
+                macro_obj["msi_stance"] = live_climate.get("macro_stance")
 
             feed_out["macro"] = macro_obj
             feed_out.pop("macro_error", None)
@@ -233,7 +238,7 @@ async def get_dashboard_summary():
     }
 
 @router.get("/api/health")
-async def health_check():
+def health_check():
     """System health check endpoint."""
     feed_ok = False
     db_ok = False

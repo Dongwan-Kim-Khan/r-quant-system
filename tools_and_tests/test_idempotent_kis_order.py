@@ -26,10 +26,9 @@ def tearDownModule():
         shutil.rmtree(_TEST_DB_DIR, ignore_errors=True)
     except Exception:
         pass
-    if _PREV_DB_PATH is None:
-        os.environ.pop("AL_SANGMOO_DB_PATH", None)
-    else:
+    if _PREV_DB_PATH is not None and os.path.exists(_PREV_DB_PATH):
         os.environ["AL_SANGMOO_DB_PATH"] = _PREV_DB_PATH
+
 
 from al_sangmoo.infrastructure.idempotent_order import (
     is_broker_order_ack,

@@ -947,7 +947,7 @@ def main():
     except Exception as e:
         print(f"[SQLite DB Warning] {e}")
         
-    # 6. Generate Modern Responsive HTML & Send Email
+    # 6. Generate the HTML briefing archive (file only: email dispatch was removed)
     html_content = generate_email_content(today_str, dual_consensus, strat1_exclusive, strat2_exclusive, portfolio_alerts, health_status, stream_info, feed_data)
     out_html_path = os.path.join(REPORTS_DIR, f"briefing_{today_str}.html")
     with open(out_html_path, "w", encoding="utf-8") as f:

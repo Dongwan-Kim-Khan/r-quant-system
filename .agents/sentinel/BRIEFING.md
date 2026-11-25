@@ -1,27 +1,28 @@
-# BRIEFING — 2026-08-26T07:05:39Z
+# BRIEFING — 2026-10-14T05:34:25Z
 
 ## Mission
-Coordinate and monitor end-to-end security, architectural, logic, and code quality audit of Al-Sangmoo Institutional Quant Trading Platform, deliver structured findings report, and implement complete remediations with automated test verification.
+Purge legacy MSI code from R-Quant trading engine, audit trailing stop execution against C-2 quantitative constitution, and produce execution diagnostic for 2026-10-13 session.
 
 ## 🔒 My Identity
 - Archetype: sentinel
 - Working directory: d:\코딩\R\.agents\sentinel
-- Orchestrator: ad32c871-27d7-4720-919f-dfe6910b76e0
+- Orchestrator: f0203b6d-939f-4e8e-943f-2774e8a4d768
 - Victory Auditor: [to be spawned on victory claim]
 
 ## 🔒 Key Constraints
 - No technical decisions — relay only
 - Victory Audit is MANDATORY before reporting completion
-- Must verify test suites pass (test_phase5_1_security.py, test_phase5_2_concurrency.py, test_phase5_3_ssot_quant.py, test_phase5_4_kis_modular.py, tests/test_autopilot.py)
+- Keep context ultra-light; do not write code or analyze problems
+- Preserve mock account (VIRTUAL_PAPER) portfolio records in quant_trades.db untouched
 
 ## User Context
-- **Last user request**: End-to-end audit, findings report, and complete remediations across R1-R5 with automated test verification.
+- **Last user request**: Single self-contained quant engine audit and legacy purge (MSI removal from order_guardrail, C-2 trailing stop audit, 2026-10-13 session diagnostic).
 - **Pending clarifications**: none
 - **Delivered results**: none
 
 ## Project Status
 - **Phase**: in progress
-- **Route**: General -> teamwork_preview_orchestrator
+- **Route**: SWE Light -> teamwork_preview_swe (conversationId: f0203b6d-939f-4e8e-943f-2774e8a4d768)
 
 ## Victory Audit Status
 - **Triggered**: no
@@ -29,4 +30,5 @@ Coordinate and monitor end-to-end security, architectural, logic, and code quali
 - **Retry count**: 0
 
 ## Artifact Index
-- d:\코딩\R\.agents\ORIGINAL_REQUEST.md — Original User Request
+- d:\코딩\R\.agents\teamwork\ORIGINAL_REQUEST.md — Original User Request
+- d:\코딩\R\.agents\teamwork\swe_1 — SWE Orchestrator workspace

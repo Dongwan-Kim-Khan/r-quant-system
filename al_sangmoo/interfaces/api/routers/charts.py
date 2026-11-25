@@ -277,11 +277,21 @@ async def get_chart_data(ticker: str):
     if not re.match(r'^[A-Za-z0-9가-힣.\^=-]{1,15}$', raw_query):
         raise HTTPException(status_code=400, detail="유효하지 않은 종목 티커입니다.")
     
-    ticker_resolved = resolve_ticker(raw_query)
-    ticker_clean = re.sub(r'[^A-Za-z0-9.\^=-]', '', ticker_resolved).strip().upper()
+    from al_sangmoo.core.constants import is_market_ticker
+    raw_clean = re.sub(r'[^A-Za-z0-9.\^=-]', '', raw_query).strip().upper()
+    direct_file = os.path.abspath(os.path.join(CHARTS_DIR, f"{raw_clean}.json"))
+    charts_dir_abs = os.path.abspath(CHARTS_DIR)
+
+    # Fast path: If chart file for the exact ticker requested already exists on disk, preserve it directly!
+    if os.path.exists(direct_file) and direct_file.startswith(charts_dir_abs + os.sep) and is_market_ticker(raw_clean):
+        ticker_clean = raw_clean
+        ticker_resolved = raw_clean
+    else:
+        ticker_resolved = resolve_ticker(raw_query)
+        ticker_clean = re.sub(r'[^A-Za-z0-9.\^=-]', '', ticker_resolved).strip().upper()
+
     if not ticker_clean:
         raise HTTPException(status_code=400, detail="유효하지 않은 종목 티커입니다.")
-    from al_sangmoo.core.constants import is_market_ticker
     if not is_market_ticker(ticker_clean):
         raise HTTPException(status_code=404, detail=f"'{ticker}' 종목의 시세 데이터를 불러올 수 없습니다.")
 
@@ -297,7 +307,6 @@ async def get_chart_data(ticker: str):
                     return cached
 
     chart_file = os.path.abspath(os.path.join(CHARTS_DIR, f"{ticker_clean}.json"))
-    charts_dir_abs = os.path.abspath(CHARTS_DIR)
 
     # Path traversal protection
     if not chart_file.startswith(charts_dir_abs + os.sep) and chart_file != charts_dir_abs:
@@ -317,12 +326,11 @@ async def get_chart_data(ticker: str):
                         session_date = get_market_session_date(ticker_clean)
                         # If active session is today (e.g. 2026-08-27), last completed candle should be at least 2026-08-26
                         # If last candle is 2026-08-25 or older, there is a missing completed day gap -> recompute
-                        from datetime import datetime, timedelta
+                        from datetime import datetime
+                        from al_sangmoo.core.market_time import previous_trading_day_for_ticker
                         try:
-                            s_dt = datetime.strptime(session_date, "%Y-%m-%d")
-                            prev_s_dt = s_dt - timedelta(days=1)
-                            while prev_s_dt.weekday() >= 5:
-                                prev_s_dt -= timedelta(days=1)
+                            s_dt = datetime.strptime(session_date, "%Y-%m-%d").date()
+                            prev_s_dt = previous_trading_day_for_ticker(ticker_clean, s_dt)
                             prev_session_str = prev_s_dt.strftime("%Y-%m-%d")
                             if last_c_date < prev_session_str:
                                 cached_data = None  # Cache has missing completed day, trigger fresh compute

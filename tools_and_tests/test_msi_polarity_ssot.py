@@ -93,11 +93,12 @@ class TestCapitalRegimeNotMsi65(unittest.TestCase):
 
 
 class TestDownstreamConsumers(unittest.TestCase):
-    def test_order_guardrail_blocks_high_msi_not_low(self):
-        blocked = validate_pre_trade_guardrail("NVDA", 100.0, 10.0, 10000.0, [], msi_score=80.0)
-        self.assertFalse(blocked["allowed"])
-        allowed = validate_pre_trade_guardrail("NVDA", 100.0, 10.0, 10000.0, [], msi_score=20.0)
-        self.assertTrue(allowed["allowed"])
+    def test_order_guardrail_does_not_block_high_msi_under_c2(self):
+        """Under C-2 constitution, order_guardrail does not block on MSI (regime is SPY >= SMA200, entry is QQQ >= SMA20)."""
+        allowed_high = validate_pre_trade_guardrail("NVDA", 100.0, 10.0, 10000.0, [], msi_score=80.0)
+        self.assertTrue(allowed_high["allowed"])
+        allowed_low = validate_pre_trade_guardrail("NVDA", 100.0, 10.0, 10000.0, [], msi_score=20.0)
+        self.assertTrue(allowed_low["allowed"])
 
     def test_position_sizer_zero_on_cash_exit(self):
         red = calculate_dynamic_position_size(100000.0, 100.0, 3.0, msi_score=85.0)

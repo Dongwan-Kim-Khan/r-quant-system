@@ -91,6 +91,7 @@ def normalize_kis_day_order(raw: Dict[str, Any]) -> Dict[str, Any]:
         or "REJECT" in status_text
         or "거부" in status_text
     )
+    order_date = _order_date(raw)
     return {
         "ticker": ticker,
         "side": side,
@@ -103,8 +104,22 @@ def normalize_kis_day_order(raw: Dict[str, Any]) -> Dict[str, Any]:
         "status_text": status_text,
         "order_id": order_id,
         "client_order_id": client_oid,
+        "order_date": order_date,
         "raw": raw,
     }
+
+
+def _order_date(raw: Dict[str, Any]) -> str:
+    """YYYYMMDD order date from a KIS row (ord_dt), or '' when the row has none."""
+    value = (
+        raw.get("ord_dt")
+        or raw.get("ORD_DT")
+        or raw.get("dmst_ord_dt")
+        or raw.get("order_date")
+        or ""
+    )
+    digits = "".join(ch for ch in str(value) if ch.isdigit())
+    return digits[:8] if len(digits) >= 8 else ""
 
 
 def match_day_order(
@@ -115,15 +130,22 @@ def match_day_order(
     price: float,
     client_order_id: Optional[str] = None,
     price_tolerance: float = 0.02,
+    min_order_date: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Find a broker day-book row that corresponds to our attempted order.
     Prefer exact client_order_id; otherwise ticker + side + qty + price band.
+
+    Cancelled/rejected rows never confirm an order. The fuzzy fallback also skips
+    rows that carry a different client_order_id or an order date before
+    ``min_order_date`` (YYYYMMDD), so a stale order from a previous session cannot
+    be mistaken for the one we just attempted.
     """
     want_ticker = str(ticker).strip().upper()
     want_side = str(side).strip().upper()
     want_qty = int(qty)
     want_cid = str(client_order_id or "").strip().upper()
+    min_date = "".join(ch for ch in str(min_order_date or "") if ch.isdigit())[:8]
 
     normalized: List[Dict[str, Any]] = []
     for o in orders or []:
@@ -139,16 +161,27 @@ def match_day_order(
                 "price": float(o.get("price") or 0),
                 "order_id": str(o.get("order_id") or ""),
                 "client_order_id": str(o.get("client_order_id") or "").upper(),
+                "is_cancelled": bool(o.get("is_cancelled")),
+                "order_date": _order_date(o),
                 "raw": o,
             })
 
     if want_cid:
         for row in normalized:
+            if row.get("is_cancelled"):
+                continue
             if row.get("client_order_id") == want_cid and row.get("ticker") == want_ticker:
                 return row
 
     for row in normalized:
         if row.get("ticker") != want_ticker:
+            continue
+        if row.get("is_cancelled"):
+            continue
+        row_cid = str(row.get("client_order_id") or "")
+        if want_cid and row_cid and row_cid != want_cid:
+            continue
+        if min_date and row.get("order_date") and row["order_date"] < min_date:
             continue
         if row.get("side") and row.get("side") != want_side:
             continue

@@ -33,7 +33,13 @@ def classify_msi_stance(msi_score: float) -> str:
 
 
 def is_new_buy_blocked(msi_score: float) -> bool:
-    """CASH_EXIT (MSI >= 75): block all new entries."""
+    """
+    [LEGACY HELPER / DEPRECATED]
+    CASH_EXIT (MSI >= 75) stance check.
+    Under the C-2 constitution, pre-trade satellite entries are governed strictly by
+    SPY >= SMA200 (Regime) and QQQ >= SMA20 (Trend Gate), NOT by MSI gating.
+    Retained only for backward compatibility with diagnostic scripts and legacy tests.
+    """
     return classify_msi_stance(msi_score) == "CASH_EXIT"
 
 
@@ -205,12 +211,16 @@ def evaluate_macro_stance(
     buy_count: int = 0,
     matched_shocks: Optional[List[str]] = None,
     transcript: str = "",
-    title: str = ""
+    title: str = "",
+    nlp_points: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Single Authoritative Source of Truth for Macro Stance Index 2.0 (MSI 2.0).
     MSI 2.0 Formula (0.0 ~ 100.0 pt):
       MSI = M_hard (max 60.0 pt) + M_nlp (max 25.0 pt) + M_shock (max 15.0 pt)
+
+    `nlp_points` re-uses an already-scored M_nlp (live gauge re-evaluation) instead of
+    re-deriving it without the original transcript.
     """
     if gauges is None:
         gauges = {}
@@ -268,7 +278,9 @@ def evaluate_macro_stance(
     m_hard = round(us10y_pts + vix_pts + wti_pts + dxy_pts, 1)
 
     # 2. Host Spoken NLP Directive Sentiment (M_nlp: max 25.0 pts)
-    if transcript:
+    if nlp_points is not None:
+        m_nlp = min(25.0, max(0.0, round(float(nlp_points), 1)))
+    elif transcript:
         calc_def_count = sum(transcript.count(kw) for kw in MACRO_DEFENSE_KEYWORDS)
         calc_buy_count = sum(transcript.count(kw) for kw in ['눌림목', '매수 기회', '담아야', '모아가야', '분할 매수', '순환매 진입', '우상향'])
         defense_count = calc_def_count
@@ -367,6 +379,53 @@ def evaluate_macro_stance(
         "external_shocks": external_shocks if external_shocks else ["금리 경로 및 통화정책 영향권", "지정학적 리스크"],
         "defense_keyword_count": defense_count
     }
+
+
+def scored_shocks(climate: Optional[Dict[str, Any]]) -> List[str]:
+    """
+    Shocks that actually scored points in a previous evaluate_macro_stance() result.
+    When nothing scored (m_shock == 0) `external_shocks` only holds display placeholders,
+    which must not be fed back in as matched shocks (that added ~11 phantom MSI points).
+    """
+    climate = climate or {}
+    breakdown = climate.get("msi_breakdown") or {}
+    try:
+        m_shock = float(breakdown.get("m_shock") or 0.0)
+    except (TypeError, ValueError):
+        m_shock = 0.0
+    if m_shock <= 0:
+        return []
+    return [str(s) for s in (climate.get("external_shocks") or [])]
+
+
+def reevaluate_macro_climate(
+    climate: Optional[Dict[str, Any]],
+    gauges: Dict[str, Any],
+    title: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Refresh a stream-derived MSI with live hard gauges only: M_nlp and M_shock keep the
+    values scored from the original broadcast. Returns None when there is no breakdown.
+    """
+    climate = climate or {}
+    breakdown = climate.get("msi_breakdown") or {}
+    if not breakdown:
+        return None
+    if any(
+        isinstance(gauges.get(key), dict) and gauges[key].get("live") is False
+        for key in ("us10y", "vix", "wti", "dxy")
+    ):
+        # A placeholder gauge (fetch failed) must not overwrite the scored MSI.
+        return None
+    nlp = breakdown.get("m_nlp")
+    return evaluate_macro_stance(
+        gauges=gauges,
+        defense_count=int(breakdown.get("def_count", 0) or 0),
+        buy_count=int(breakdown.get("buy_count", 0) or 0),
+        matched_shocks=scored_shocks(climate),
+        title=title,
+        nlp_points=float(nlp) if nlp is not None else None,
+    )
 
 
 def calculate_msi_regime(

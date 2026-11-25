@@ -28,6 +28,7 @@ STOCK_DIRECTORY = [
     {"ticker": "INTC", "name_kr": "인텔", "name_en": "Intel Corp", "market": "NASDAQ"},
     {"ticker": "ASML", "name_kr": "에이에스엠엘", "name_en": "ASML Holding NV", "market": "NASDAQ"},
     {"ticker": "AMAT", "name_kr": "어플라이드 머티어리얼즈", "name_en": "Applied Materials", "market": "NASDAQ"},
+    {"ticker": "TER", "name_kr": "테라다인", "name_en": "Teradyne Inc", "market": "NASDAQ"},
     {"ticker": "LRCX", "name_kr": "램리서치", "name_en": "Lam Research", "market": "NASDAQ"},
     {"ticker": "KLAC", "name_kr": "케이엘에이", "name_en": "KLA Corp", "market": "NASDAQ"},
     {"ticker": "SMCI", "name_kr": "슈퍼마이크로", "name_en": "Super Micro Computer", "market": "NASDAQ"},
@@ -94,11 +95,13 @@ STOCK_DIRECTORY = [
 
 KR_CODE_REGEX = re.compile(r'^\d{6}$')
 
+CORPORATE_STOP_WORDS = frozenset({"INC", "CORP", "PLC", "HOLDINGS", "HOLDING", "TRUST", "ETF", "CLASS", "CO", "AND", "THE"})
+
 def _get_cached_price(ticker: str) -> float:
     try:
-        from pathlib import Path
         import json
-        c_path = Path(__file__).resolve().parents[2] / "data" / "charts" / f"{ticker.upper()}.json"
+        from al_sangmoo.core.config import CHARTS_DIR
+        c_path = CHARTS_DIR / f"{ticker.upper()}.json"
         if c_path.exists():
             with open(c_path, 'r', encoding='utf-8') as f:
                 c_data = json.load(f)
@@ -107,12 +110,47 @@ def _get_cached_price(ticker: str) -> float:
         pass
     return 0.0
 
+_KNOWN_MARKET_TICKERS = None
+
+def get_known_tickers() -> set:
+    """Returns the set of all known valid stock ticker symbols in uppercase."""
+    global _KNOWN_MARKET_TICKERS
+    if _KNOWN_MARKET_TICKERS is not None:
+        return _KNOWN_MARKET_TICKERS
+    
+    known = set()
+    for item in STOCK_DIRECTORY:
+        known.add(item["ticker"].upper())
+    
+    try:
+        from al_sangmoo.domain.quant.dynamic_universe import SECTOR_MASTER_CANDIDATES
+        for sec, tickers in SECTOR_MASTER_CANDIDATES.items():
+            for t in tickers:
+                known.add(t.upper())
+    except Exception:
+        pass
+
+    try:
+        from al_sangmoo.core.config import CHARTS_DIR
+        from al_sangmoo.core.constants import is_market_ticker
+        if CHARTS_DIR.exists():
+            for f in CHARTS_DIR.glob("*.json"):
+                stem = f.stem.upper()
+                if is_market_ticker(stem):
+                    known.add(stem)
+    except Exception:
+        pass
+
+    _KNOWN_MARKET_TICKERS = known
+    return _KNOWN_MARKET_TICKERS
+
 def resolve_ticker(query: str) -> str:
     """
     Resolves raw user search input into a standardized Yahoo Finance ticker symbol.
     - Resolves Korean/English aliases (e.g. '애플' -> 'AAPL', '삼전' -> '005930.KS')
     - Formats 6-digit Korean codes ('005930' -> '005930.KS')
     - Cleans whitespace and upper-cases US tickers ('aapl' -> 'AAPL')
+    - Never lets company name substrings hijack valid tickers (e.g. 'TER' -> AMAT, 'BA' -> COIN).
     """
     if not query:
         return "AMZN"
@@ -129,20 +167,12 @@ def resolve_ticker(query: str) -> str:
         # Default to .KS if not specified
         return f"{q_raw}.KS"
 
-    # 2. Resolve exact ticker first. Never let a company-name substring
-    # steal a valid symbol (e.g. APP matched "Apple Inc" -> AAPL).
-    for item in STOCK_DIRECTORY:
-        if q_clean == item["ticker"].upper():
-            return item["ticker"]
+    # 2. Known market ticker check (Never let company name or alias steal a valid symbol!)
+    known = get_known_tickers()
+    if q_clean in known:
+        return q_clean
 
-    # 3. Resolve exact/partial company names only after ticker exact matching.
-    for item in STOCK_DIRECTORY:
-        if q_raw == item["name_kr"] or q_raw in item["name_kr"]:
-            return item["ticker"]
-        if q_clean == item["name_en"].upper() or q_clean in item["name_en"].upper():
-            return item["ticker"]
-
-    # 4. Special aliases / colloquial terms
+    # 3. Special aliases / colloquial terms
     alias_map = {
         "삼전": "005930.KS",
         "하이닉스": "000660.KS",
@@ -166,7 +196,21 @@ def resolve_ticker(query: str) -> str:
     if q_raw in alias_map:
         return alias_map[q_raw]
 
-    # 5. Fallback to clean uppercase symbol
+    # 4. Korean company name match
+    for item in STOCK_DIRECTORY:
+        if q_raw == item["name_kr"] or q_raw in item["name_kr"]:
+            return item["ticker"]
+
+    # 5. English company name match (exact, startswith, or whole word match - NEVER mid-word substring!)
+    for item in STOCK_DIRECTORY:
+        name_en = item["name_en"].upper()
+        if q_clean == name_en or name_en.startswith(q_clean + " "):
+            return item["ticker"]
+        words = [w for w in re.split(r'[\s.,-]+', name_en) if w not in CORPORATE_STOP_WORDS]
+        if q_clean in words and len(q_clean) >= 3:
+            return item["ticker"]
+
+    # 6. Fallback to clean uppercase symbol
     return q_clean
 
 def search_ticker_suggestions(query: str, limit: int = 8) -> List[Dict[str, Any]]:
@@ -177,30 +221,49 @@ def search_ticker_suggestions(query: str, limit: int = 8) -> List[Dict[str, Any]
     if not query or len(query.strip()) == 0:
         matches = list(STOCK_DIRECTORY[:limit])
     else:
-        q_lower = query.strip().lower()
-        q_upper = query.strip().upper()
+        q_raw = query.strip()
+        q_lower = q_raw.lower()
+        q_upper = q_raw.upper()
 
         matches = []
         
-        # Priority 1: Ticker exact/prefix match
+        # Priority 1: Ticker exact match
         for item in STOCK_DIRECTORY:
-            if item["ticker"].startswith(q_upper):
+            if item["ticker"].upper() == q_upper:
+                matches.append(item)
+
+        # Priority 1b: Ticker prefix match
+        for item in STOCK_DIRECTORY:
+            if item not in matches and item["ticker"].upper().startswith(q_upper):
                 matches.append(item)
                 
-        # Priority 2: Korean or English name match
+        # Priority 2: Korean or English name match (word prefix, not mid-word substring)
         for item in STOCK_DIRECTORY:
             if item not in matches:
-                if q_lower in item["name_kr"].lower() or q_lower in item["name_en"].lower():
+                if q_lower in item["name_kr"].lower():
                     matches.append(item)
+                else:
+                    words = [w for w in re.split(r'[\s.,-]+', item["name_en"].lower()) if w.upper() not in CORPORATE_STOP_WORDS]
+                    if any(w.startswith(q_lower) for w in words if w):
+                        matches.append(item)
 
-        # Priority 3: Fallback custom ticker if valid format
-        if not matches and re.match(r'^[A-Za-z0-9.\^=-]{1,15}$', q_upper):
-            matches.append({
-                "ticker": q_upper,
-                "name_kr": f"직접 검색 ({q_upper})",
-                "name_en": "Custom Global Ticker",
-                "market": "GLOBAL"
-            })
+        # Priority 3: Fallback custom or known ticker if valid format
+        if not any(m.get("ticker", "").upper() == q_upper for m in matches):
+            from al_sangmoo.core.constants import is_market_ticker
+            if q_upper in get_known_tickers():
+                matches.insert(0, {
+                    "ticker": q_upper,
+                    "name_kr": f"직접 검색 ({q_upper})",
+                    "name_en": "Global Ticker",
+                    "market": "GLOBAL"
+                })
+            elif not matches and is_market_ticker(q_upper):
+                matches.append({
+                    "ticker": q_upper,
+                    "name_kr": f"직접 검색 ({q_upper})",
+                    "name_en": "Custom Global Ticker",
+                    "market": "GLOBAL"
+                })
 
     enriched = []
     for item in matches[:limit]:

@@ -41,7 +41,7 @@ def resolve_guardrail_max_allocation_pct(
     """
     Resolves the maximum equity allocation percentage allowed for a given pre-trade order.
     
-    1. If explicit_max_pct is provided (> 0), it is respected directly.
+    1. If explicit_max_pct is provided (> 0), it may only tighten the policy cap below.
     2. Cash Proxy (QQQ, QLD):
        - Core / unleveraged: up to 100% (1.00)
        - Leveraged mode or QLD: up to 150% (1.50)
@@ -56,7 +56,18 @@ def resolve_guardrail_max_allocation_pct(
        - Other / fallback / unranked: 38% (0.38) in bull, 25% (0.25) in bear
     """
     if explicit_max_pct is not None and explicit_max_pct > 0.0:
-        return float(explicit_max_pct)
+        # A caller-supplied cap (e.g. an API request field) must never raise the policy cap.
+        policy_pct = resolve_guardrail_max_allocation_pct(
+            ticker,
+            active_holdings=active_holdings,
+            slot_rank=slot_rank,
+            is_bull=is_bull,
+            leverage_mode=leverage_mode,
+            msi_score=msi_score,
+            explicit_max_pct=None,
+            feed_data=feed_data,
+        )
+        return min(float(explicit_max_pct), policy_pct)
 
     ticker_clean = ticker.strip().upper()
 
@@ -125,7 +136,10 @@ def resolve_guardrail_max_allocation_pct(
         sat_tickers = [
             str(h.get("ticker", "")).strip().upper()
             for h in (active_holdings or [])
-            if str(h.get("ticker", "")).strip() and not is_proxy_ticker(str(h.get("ticker", "")))
+            if str(h.get("ticker", "")).strip()
+            and not is_proxy_ticker(str(h.get("ticker", "")))
+            and str(h.get("status", "HOLDING")).upper() not in ("SOLD", "CLOSED")
+            and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
         ]
         distinct_sats = list(dict.fromkeys(sat_tickers))
         if ticker_clean in distinct_sats:
@@ -146,6 +160,34 @@ def resolve_guardrail_max_allocation_pct(
             return 0.30  # 25% + 5% buffer
         else:
             return 0.25
+
+
+def _extract_holding_val(h: Dict[str, Any]) -> float:
+    """Safely extracts current valuation or cost of a holding lot without NoneType crashes."""
+    cv = h.get("current_value")
+    if cv is not None:
+        try:
+            f = float(cv)
+            if f > 0.0:
+                return f
+        except (TypeError, ValueError):
+            pass
+    tc = h.get("total_cost")
+    if tc is not None:
+        try:
+            f = float(tc)
+            if f > 0.0:
+                return f
+        except (TypeError, ValueError):
+            pass
+    try:
+        qty = float(h.get("quantity") or 0.0)
+        px = float(h.get("current_price") or h.get("buy_price") or 0.0)
+        if qty > 0.0 and px > 0.0:
+            return qty * px
+    except (TypeError, ValueError):
+        pass
+    return 0.0
 
 
 def validate_pre_trade_guardrail(
@@ -179,6 +221,12 @@ def validate_pre_trade_guardrail(
     if price <= 0.0 or quantity <= 0.0:
         return {"allowed": False, "reason": "가격과 수량은 0보다 커야 합니다."}
 
+    if total_equity <= 0.0:
+        return {
+            "allowed": False,
+            "reason": f"유효하지 않은 계좌 총자산(${total_equity:,.2f})입니다. 총자산이 0 이하인 경우 주문이 차단됩니다."
+        }
+
     order_value = price * quantity
     if order_value < min_order_dollar:
         return {"allowed": False, "reason": f"최소 주문 금액(${min_order_dollar}) 미만입니다."}
@@ -197,23 +245,6 @@ def validate_pre_trade_guardrail(
                 ),
             }
 
-    # 2. Systemic Macro Guardrail (CASH_EXIT Rule) — MSI is a risk index
-    if msi_score is None:
-        try:
-            _f = feed_data if feed_data is not None else load_feed_snapshot()
-            from al_sangmoo.domain.quant.macro import extract_msi_score
-            msi_score = extract_msi_score(_f.get("macro"))
-        except Exception:
-            msi_score = 50.0
-    if msi_score is None:
-        msi_score = 50.0
-
-    from al_sangmoo.domain.quant.macro import is_new_buy_blocked
-    if is_new_buy_blocked(msi_score):
-        return {
-            "allowed": False,
-            "reason": f"[CASH_EXIT] 거시 위험 지수 임계치 초과(MSI {msi_score:.1f}점)로 신규 매수가 전면 차단되었습니다."
-        }
 
     # 3. Single-Asset Max Allocation Cap (Dynamic C1-M2 / Cash Proxy Sizing)
     effective_max_pct = resolve_guardrail_max_allocation_pct(
@@ -228,20 +259,21 @@ def validate_pre_trade_guardrail(
     )
 
     existing_holding_val = sum(
-        float(h.get('current_value', h.get('total_cost', 0)))
+        _extract_holding_val(h)
         for h in (active_holdings or [])
         if str(h.get('ticker', '')).strip().upper() == ticker_clean
+        and str(h.get('status', 'HOLDING')).upper() not in ("SOLD", "CLOSED")
+        and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
     )
     combined_val = existing_holding_val + order_value
     
-    if total_equity > 0:
-        allocation_fraction = combined_val / total_equity
-        if allocation_fraction > effective_max_pct:
-            max_allowed_val = total_equity * effective_max_pct
-            return {
-                "allowed": False,
-                "reason": f"단일 종목 최대 한도({effective_max_pct*100:.0f}%, ${max_allowed_val:,.2f})를 초과합니다 (요청금액: ${combined_val:,.2f})."
-            }
+    allocation_fraction = combined_val / total_equity
+    if allocation_fraction > effective_max_pct:
+        max_allowed_val = total_equity * effective_max_pct
+        return {
+            "allowed": False,
+            "reason": f"단일 종목 최대 한도({effective_max_pct*100:.0f}%, ${max_allowed_val:,.2f})를 초과합니다 (요청금액: ${combined_val:,.2f})."
+        }
 
     if use_nautilus_order_fsm():
         try:

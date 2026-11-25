@@ -23,8 +23,8 @@ async def get_autopilot_status():
 
 @router.post("/toggle", dependencies=[Depends(require_mutating_auth)])
 async def toggle_autopilot(req: AutoPilotToggleRequest):
-    """Enables or pauses the full-auto buying engine."""
-    default_autopilot.set_enabled(req.enabled)
+    """Enables or pauses the full-auto buying engine (remembered across server restarts)."""
+    default_autopilot.set_enabled_by_operator(req.enabled)
     return {
         "status": "success",
         "is_enabled": default_autopilot.is_enabled,

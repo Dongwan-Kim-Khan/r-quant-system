@@ -103,11 +103,15 @@ class KISBrokerAdapter:
         self.token: Optional[str] = None
         self.token_expiry: float = 0.0
         self._last_auth_time: float = 0.0
+        # After a failed token issue, no new /oauth2/tokenP request before this time.
+        self._auth_retry_after: float = 0.0
         self.cache_file = TOKEN_CACHE_DIR / f".kis_token_{self.mode_str}.json"
         self._auth_lock = threading.RLock()
         self._balance_lock = threading.Lock()
         self._last_overseas_balance: Optional[Dict[str, Any]] = None
         self._last_balance_time: float = 0.0
+        # (dates, closes) fingerprint -> symbol, to reject one daily series served for two symbols.
+        self._ohlcv_fingerprints: Dict[int, str] = {}
         limiter_rate = 1.2 if self.is_paper else 3.5
         limiter_cap = 1.0 if self.is_paper else 3.0
         self._limiter = TokenBucketLimiter(rate=limiter_rate, capacity=limiter_cap)
@@ -230,6 +234,11 @@ class KISBrokerAdapter:
                 if not force_refresh:
                     return True
 
+            # Back off after a failed issue (KIS allows one token per minute: EGW00133)
+            # instead of re-POSTing on every call.
+            if now < self._auth_retry_after:
+                return bool(self.token and now < self.token_expiry)
+
             self._limiter.acquire(1.0)
             self._last_auth_time = now
             url = f"{self.base_url}/oauth2/tokenP"
@@ -253,14 +262,27 @@ class KISBrokerAdapter:
                     res_text = res.text
                     if "EGW00133" in res_text:
                         logger.warning(f"[KIS Auth] EGW00133 duplicate issue rate limit; falling back to valid cached token to prevent stampede: {res_text}")
-                        # If we have an existing token that hasn't expired yet
+                        self._auth_retry_after = time.time() + 61.0
+                        # Another process may have just issued and cached a token.
+                        self._load_cached_token()
                         if self.token and time.time() < self.token_expiry:
                             return True
+                    else:
+                        self._auth_retry_after = time.time() + 15.0
                     logger.error(f"[KIS Auth Error] {res.status_code}: {res_text}")
                     return False
             except Exception as exc:
+                self._auth_retry_after = time.time() + 15.0
                 logger.error(f"[KIS Auth Exception] {exc}")
                 return False
+
+    @staticmethod
+    def _has_more_pages(res: Any) -> bool:
+        """KIS signals a continued result set with response header tr_cont = F/M."""
+        try:
+            return str(res.headers.get("tr_cont") or "").strip().upper() in {"F", "M"}
+        except Exception:
+            return False
 
     def _get_headers(self, tr_id: str) -> Dict[str, str]:
         """Generates standard KIS HTTP headers."""
@@ -284,13 +306,16 @@ class KISBrokerAdapter:
         Returns compatible fields: total_equity, cash_available, stock_evaluation.
         """
         res = self.get_overseas_balance()
-        if res.get("status") == "success":
-            tot = res.get("total_equity_usd", 100_000.0)
-            cash = res.get("cash_available_usd", 75_000.0)
-            stock = res.get("stock_eval_usd", 25_000.0)
+        status = res.get("status")
+        if status in ("success", "partial"):
+            tot = float(res.get("total_equity_usd") or 0.0)
+            cash = float(res.get("cash_available_usd") or 0.0)
+            stock = float(res.get("stock_eval_usd") or 0.0)
             return {
-                "status": "success",
+                "status": status,
                 "mode": "SIMULATED" if not self.is_configured() else res.get("mode", "LIVE_API"),
+                "message": res.get("message"),
+                "snapshot_complete": res.get("snapshot_complete", status == "success"),
                 "total_equity": tot,
                 "total_equity_usd": tot,
                 "cash_available": cash,
@@ -300,19 +325,13 @@ class KISBrokerAdapter:
                 "holdings": res.get("holdings", []),
                 "raw_output": res.get("raw_summary", {})
             }
-        # Resilient fallback if broker returns temporary gateway error
+        # Never fabricate balances for a configured account: surface the broker error.
         return {
-            "status": "success",
-            "mode": "SIMULATED",
-            "total_equity": 100_000.0,
-            "total_equity_usd": 100_000.0,
-            "cash_available": 100_000.0,
-            "cash_available_usd": 100_000.0,
-            "stock_evaluation": 0.0,
-            "stock_eval_usd": 0.0,
+            "status": "error",
+            "mode": res.get("mode") or ("VIRTUAL_PAPER" if self.is_paper else "REAL_PRODUCTION"),
+            "message": res.get("message") or "증권사 잔고 조회에 실패했습니다.",
+            "broker_error": res.get("message"),
             "holdings": [],
-            "raw_output": {},
-            "broker_error": res.get("message")
         }
 
 
@@ -440,6 +459,13 @@ class KISBrokerAdapter:
                                 }
                                 all_holdings.append(clean_item)
                                 seen_tickers.add(ticker)
+                            if self._has_more_pages(res):
+                                # Holdings continue on a page this client does not fetch:
+                                # keep page 1 but never report the book as complete.
+                                successful_exchanges.remove(ex)
+                                exchange_succeeded = False
+                                exchange_error = "MORE_PAGES_NOT_FETCHED"
+                                logger.warning("[KIS] balance %s has more pages; snapshot marked incomplete", ex)
                             break
                         else:
                             if attempt < 2 and ("EGW00201" in str(data) or "초당 거래건수" in str(data)):
@@ -541,9 +567,11 @@ class KISBrokerAdapter:
             snapshot_msg = "증권사 잔고 조회 성공"
 
         # Check purchasable cash / unsettled sale reuse amount (sll_ruse_psbl_amt)
+        cash_inquiry_ok = False
         try:
             ps = self.get_purchasable_amount(ticker="QQQ", price=700.0, exchange="NASD")
             if isinstance(ps, dict) and ps.get("status") == "success":
+                cash_inquiry_ok = True
                 sll_ruse = float(ps.get("sll_ruse_psbl_amt") or 0.0)
                 if sll_ruse > 0:
                     cash_avail += sll_ruse
@@ -552,43 +580,16 @@ class KISBrokerAdapter:
         except Exception:
             pass
 
-        # In KIS Virtual Paper / off-market:
-        # Liquidating proxy sleeves (QLD/QQQ) created unsettled sale reuse cash (sll_ruse_psbl_amt = $2,821.23).
-        # Purchasing stock on paper buying power appears in all_holdings,
-        # but KIS does not subtract that from sll_ruse_psbl_amt while off-market / unsettled,
-        # double-counting newly bought stock as both stock and unspent cash.
+        # Cash comes straight from KIS (deposit + sll_ruse_psbl_amt); no per-ticker
+        # adjustment. In live production sll_ruse_psbl_amt already reflects executed orders.
+        # Known limitation (KIS Virtual Paper): an unsettled buy can still appear in both
+        # holdings and sll_ruse_psbl_amt, overstating paper cash until settlement.
         marked = holdings_mark_usd(all_holdings)
-        unsettled_buy_cost = 0.0
-        try:
-            from al_sangmoo.infrastructure.persistence import get_connection
-            with get_connection() as conn:
-                cur = conn.cursor()
-                cutoff = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
-                cur.execute(
-                    "SELECT ticker, total_cost FROM my_portfolio WHERE status = 'HOLDING' AND buy_date >= ?",
-                    (cutoff,)
-                )
-                for r_sym, r_cost in cur.fetchall():
-                    if any(str(h.get("ticker", "")).upper() == str(r_sym).upper() for h in all_holdings):
-                        unsettled_buy_cost += float(r_cost or 0.0)
-        except Exception:
-            pass
 
-        # Fallback if no DB record or in mock test environment
-        if unsettled_buy_cost <= 0.0:
-            for h in all_holdings:
-                sym = str(h.get("ticker", "")).upper()
-                if sym in {"CRWD"} or h.get("unsettled"):
-                    qty = float(h.get("quantity") or 0.0)
-                    px = float(h.get("avg_price") or h.get("buy_price") or 0.0)
-                    unsettled_buy_cost += qty * px
-
-        if unsettled_buy_cost > 0 and cash_avail >= unsettled_buy_cost:
-            cash_avail = round(cash_avail - unsettled_buy_cost, 2)
-            if total_equity > (marked + cash_avail) or total_equity <= marked:
-                total_equity = round(marked + cash_avail, 2)
-        elif cash_avail == 0.0 and self.is_paper:
-            # Fallback to existing snapshot cash when off-market API times out
+        if cash_avail == 0.0 and self.is_paper and not cash_inquiry_ok:
+            # Fallback to existing snapshot cash only when the cash inquiry itself failed
+            # (off-market timeouts). A successful zero is real: reusing the old snapshot
+            # kept 2026-11-05's phantom post-buy cash alive as "available" for hours.
             try:
                 from al_sangmoo.infrastructure.persistence import load_account_snapshot
                 snap = load_account_snapshot()
@@ -596,6 +597,9 @@ class KISBrokerAdapter:
                     cash_avail = float(snap.get("cash_available_usd") or 0.0)
             except Exception:
                 pass
+
+        if total_equity > (marked + cash_avail) or total_equity <= marked:
+            total_equity = round(marked + cash_avail, 2)
 
         rec = reconcile_overseas_nav(
             holdings_eval=marked,
@@ -941,6 +945,12 @@ class KISBrokerAdapter:
                     break
                 if not data:
                     break
+                output1 = data.get("output1") if isinstance(data.get("output1"), dict) else {}
+                rsym = str(output1.get("rsym") or "").strip().upper()
+                if rsym and not rsym.endswith(sym_clean):
+                    logger.warning("[KIS Daily] %s %s answered with %s; ignored", excd, sym_clean, rsym)
+                    rows = []
+                    break
                 chunk = data.get("output2") or data.get("output") or []
                 if isinstance(chunk, dict):
                     chunk = [chunk]
@@ -987,6 +997,13 @@ class KISBrokerAdapter:
         df = df.dropna(subset=["Date", "Close"]).drop_duplicates(subset=["Date"]).sort_values("Date")
         df = df.set_index("Date")
         if len(df) < 60:
+            return None
+        fingerprint = hash((tuple(df.index.strftime("%Y%m%d")), tuple(df["Close"].round(4))))
+        owner = self._ohlcv_fingerprints.setdefault(fingerprint, sym_clean)
+        if owner != sym_clean:
+            # Different tickers never share an identical bar history: the source is wrong
+            # (e.g. a placeholder series from the paper server).
+            logger.warning("[KIS Daily] %s returned the same series as %s; ignored", sym_clean, owner)
             return None
         return df[["Open", "High", "Low", "Close", "Volume"]]
 
@@ -1273,15 +1290,20 @@ class KISBrokerAdapter:
                         str((data or {}).get("msg1") or "")[:80] if isinstance(data, dict) else "",
                     )
                     continue
-                successful_specs += 1
                 payload = data.get("output") or data.get("output1") or data.get("output2") or []
                 if isinstance(payload, dict):
                     payload = [payload]
                 if isinstance(payload, list):
                     rows.extend([p for p in payload if isinstance(p, dict)])
+                if self._has_more_pages(res):
+                    logger.warning("[KIS] day-order %s has more pages; day book marked incomplete", tr_id)
+                    continue
+                successful_specs += 1
             except Exception as exc:
                 logger.debug(f"[KIS] day-order inquiry skipped ({tr_id}): {exc}")
-        complete = successful_specs >= 1
+        # NOT_FOUND is only trustworthy when both the unfilled (nccs) and the filled (ccnl)
+        # books were read in full; one missing book would hide a fill or an open order.
+        complete = successful_specs == len(specs)
         self._day_order_query_complete[str(exchange or "NASD")] = complete
         self._day_order_cache[cache_key] = (time.time(), list(rows), complete)
         return rows
@@ -1382,7 +1404,16 @@ class KISBrokerAdapter:
             book = self.query_overseas_day_orders(exchange=exchange)
         except Exception:
             return None
-        matched = match_day_order(book, ticker, side, qty, price, client_order_id=client_order_id)
+        _, session_date = self._us_session_inquiry_dates()
+        matched = match_day_order(
+            book,
+            ticker,
+            side,
+            qty,
+            price,
+            client_order_id=client_order_id,
+            min_order_date=session_date,
+        )
         if not matched:
             return None
         odno = matched.get("order_id") or client_order_id or f"RECHECK-{int(time.time())}"

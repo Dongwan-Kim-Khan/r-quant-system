@@ -111,11 +111,11 @@ export const ApiClient = {
      * Fetch active portfolio holdings and financial equity summary
      */
     async getPortfolioData(reconcile = false) {
+        if (reconcile) return this._reconcilePortfolio();
         const base = getBaseUrl();
-        const suffix = reconcile ? '?reconcile=true' : '';
         let res;
         try {
-            res = await fetch(`${base}/api/portfolio${suffix}`, { cache: 'no-store' });
+            res = await fetch(`${base}/api/portfolio`, { cache: 'no-store' });
         } catch (err) {
             console.warn('[API] /api/portfolio network error:', err);
             throw new ApiError(err.message || '네트워크 오류로 포트폴리오를 불러오지 못했습니다.', { kind: 'network' });
@@ -130,6 +130,50 @@ export const ApiClient = {
         }
 
         return await res.json();
+    },
+
+    /**
+     * Broker-reconcile the ledger, then return the portfolio with a `reconcile` status.
+     * Reconciliation writes to SQLite, so it uses the authenticated POST route
+     * (serialized server-side by ORDER_MUTEX), never a GET.
+     */
+    async _reconcilePortfolio() {
+        const base = getBaseUrl();
+        let res;
+        try {
+            res = await fetch(`${base}/api/portfolio/sync`, { method: 'POST', headers: authHeaders(), cache: 'no-store' });
+        } catch (err) {
+            console.warn('[API] /api/portfolio/sync network error:', err);
+            throw new ApiError(err.message || '네트워크 오류로 포트폴리오를 불러오지 못했습니다.', { kind: 'network' });
+        }
+
+        let body = null;
+        try { body = await res.json(); } catch (_) {}
+
+        if (res.ok && body && body.portfolio) {
+            const report = body.report || {};
+            const status = body.status === 'skipped' ? 'skipped' : 'success';
+            return Object.assign({}, body.portfolio, {
+                reconcile: { status, message: report.message || '대조 완료' },
+            });
+        }
+        if (res.status === 502 && body && body.portfolio) {
+            return Object.assign({}, body.portfolio, {
+                reconcile: { status: 'error', message: errorDetail(body, '대조 실패') },
+            });
+        }
+        if (res.status === 401 || res.status === 503) {
+            // Auth is armed but this browser has no API key: show the ledger without reconciling.
+            console.warn(`[API] /api/portfolio/sync HTTP ${res.status}: reconciliation skipped`);
+            const port = await this.getPortfolioData(false);
+            return Object.assign({}, port, {
+                reconcile: { status: 'skipped', message: errorDetail(body, '인증이 필요해 대조를 건너뛰었습니다.') },
+            });
+        }
+
+        const detail = errorDetail(body, '포트폴리오 대조 실패');
+        console.warn(`[API] /api/portfolio/sync HTTP ${res.status}:`, detail);
+        throw new ApiError(detail, { status: res.status, kind: 'http', data: body });
     },
 
     // In-memory client cache for instant chart switching (0ms response)

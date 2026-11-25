@@ -73,7 +73,7 @@ async def _run_background_scan_pipeline():
         # Ensure broadcast payload contains live macro gauges
         try:
             from al_sangmoo.interfaces.api.routers.dashboard import get_live_macro_gauges
-            live_g = get_live_macro_gauges()
+            live_g = await asyncio.to_thread(get_live_macro_gauges)
             if live_g and isinstance(data.get("macro"), dict):
                 data["macro"]["macro_gauges"] = live_g
         except Exception:
@@ -94,6 +94,16 @@ async def _run_background_scan_pipeline():
     finally:
         async with _scan_lock:
             set_is_scanning(False)
+
+async def run_scan_if_idle() -> bool:
+    """Run the background scan unless one is already running; True when this call ran it."""
+    async with _scan_lock:
+        if get_is_scanning():
+            return False
+        set_is_scanning(True)
+    await _run_background_scan_pipeline()
+    return True
+
 
 @router.post("/api/scan_now", dependencies=[Depends(require_mutating_auth)])
 async def trigger_scan_now():

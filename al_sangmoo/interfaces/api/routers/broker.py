@@ -9,9 +9,11 @@ from pydantic import BaseModel, Field, field_validator
 logger = logging.getLogger(__name__)
 from al_sangmoo.core.auth import require_mutating_auth
 from al_sangmoo.infrastructure.brokers.kis_broker import default_kis_broker
-from al_sangmoo.infrastructure.idempotent_order import is_broker_order_ack
+from al_sangmoo.infrastructure.idempotent_order import is_broker_order_ack, make_client_order_id
+from al_sangmoo.domain.risk.manual_order_intent import claim_manual_order, settle_manual_order
 from al_sangmoo.domain.risk import exit_cooldown
 from al_sangmoo.domain.risk.cash_proxy import is_proxy_ticker
+from al_sangmoo.domain.risk.exchange_router import resolve_order_exchange
 from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail, ORDER_MUTEX
 from al_sangmoo.domain.reconciliation import check_sync
 from al_sangmoo.infrastructure.persistence import (
@@ -33,8 +35,8 @@ class BrokerOrderRequest(BaseModel):
     price: Optional[float] = Field(default=0.0, ge=0.0)
     buy_price: Optional[float] = Field(default=None, ge=0.0)
     buy_date: Optional[str] = Field(default=None)
-    order_type: Optional[str] = Field(default="00", description="'00': Limit (지정가), '01': Market")
-    exchange: Optional[str] = Field(default="NASD", description="'NASD', 'NYSE', 'AMEX'")
+    order_type: Optional[Literal["00", "01"]] = Field(default="00", description="'00': Limit (지정가), '01': Market (domestic only)")
+    exchange: Optional[Literal["NASD", "NYSE", "AMEX"]] = Field(default=None, description="'NASD', 'NYSE', 'AMEX' (auto when omitted)")
     slot_rank: Optional[int] = Field(default=None, ge=1, le=5)
     max_single_asset_pct: Optional[float] = Field(default=None, gt=0.0, le=2.0)
 
@@ -64,7 +66,10 @@ def get_broker_status():
 @router.get("/balance")
 def get_broker_balance():
     """Queries live US equity cash balance and portfolio equity from KIS."""
-    return default_kis_broker.get_account_balance()
+    res = default_kis_broker.get_account_balance()
+    if res.get("status") == "error":
+        return JSONResponse(status_code=502, content={"detail": res.get("message"), **res})
+    return res
 
 
 @router.post("/reconcile", dependencies=[Depends(require_mutating_auth)])
@@ -92,10 +97,19 @@ async def execute_broker_order(order: BrokerOrderRequest):
     Guaranteed atomic via ORDER_MUTEX.
     """
     async with ORDER_MUTEX:
-        final_qty = int(order.qty if order.qty is not None else (order.quantity or 1))
+        raw_qty = order.qty if order.qty is not None else (order.quantity or 1)
+        if float(raw_qty) != int(raw_qty):
+            raise HTTPException(status_code=400, detail="증권사 주문은 정수 주식 수량만 허용됩니다.")
+        final_qty = int(raw_qty)
         final_price = float(order.price if order.price > 0 else (order.buy_price or 0.0))
         final_side = (order.side or "BUY").upper()
         ticker_clean = order.ticker.upper()
+        is_domestic = ticker_clean.endswith((".KS", ".KQ")) or (len(ticker_clean) == 6 and ticker_clean.isdigit())
+        if order.order_type == "01" and not is_domestic:
+            raise HTTPException(status_code=400, detail="KIS 해외주식은 시장가 주문을 지원하지 않습니다. 지정가(00)를 사용하세요.")
+        if final_price <= 0:
+            raise HTTPException(status_code=400, detail="사전 리스크 검증과 지정가 주문을 위해 가격(price)이 필요합니다.")
+        target_exchange = order.exchange or resolve_order_exchange(ticker_clean)
         if (
             final_side == "BUY"
             and not is_proxy_ticker(ticker_clean)
@@ -117,7 +131,7 @@ async def execute_broker_order(order: BrokerOrderRequest):
             live_port = get_live_portfolio()
             total_equity = float(live_port.get("total_equity_usd") or 100_000.0)
         
-        order_price = final_price if final_price > 0 else 100.0
+        order_price = final_price
         eval_res = validate_pre_trade_guardrail(
             ticker=order.ticker,
             price=order_price,
@@ -130,16 +144,39 @@ async def execute_broker_order(order: BrokerOrderRequest):
         if not eval_res["allowed"] and final_side == "BUY":
             raise HTTPException(status_code=400, detail=f"Pre-Trade Risk Violation: {eval_res['reason']}")
 
-        # 2. Execute Order via KIS Broker Gateway
-        result = await asyncio.to_thread(
-            default_kis_broker.place_order,
-            ticker=order.ticker,
-            side=final_side,
-            qty=final_qty,
-            price=final_price,
-            order_type=order.order_type,
-            exchange=order.exchange
+        # 2. Execute Order via KIS Broker Gateway (durable intent first, like Guardian/Autopilot)
+        use_intent = default_kis_broker.is_configured()
+        client_order_id = make_client_order_id()
+        broker_held = sum(
+            float(h.get("quantity") or 0.0)
+            for h in (balance_info.get("holdings") or [])
+            if str(h.get("ticker", "")).upper() == ticker_clean
         )
+        if use_intent and not claim_manual_order(
+            ticker_clean, final_side, final_qty, final_price, target_exchange,
+            client_order_id, baseline_quantity=broker_held,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{ticker_clean} {final_side} 주문이 이미 체결·원장 대조 대기 중입니다.",
+            )
+        try:
+            result = await asyncio.to_thread(
+                default_kis_broker.place_order,
+                ticker=order.ticker,
+                side=final_side,
+                qty=final_qty,
+                price=final_price,
+                order_type=order.order_type or "00",
+                exchange=target_exchange,
+                client_order_id=client_order_id,
+            )
+        except Exception as exc:
+            if use_intent:
+                settle_manual_order(ticker_clean, final_side, final_qty, final_price, client_order_id, exc=exc)
+            raise
+        if use_intent:
+            settle_manual_order(ticker_clean, final_side, final_qty, final_price, client_order_id, broker_res=result)
 
         # 3. If Order Submitted / Filled, sync to SQLite
         if is_broker_order_ack(result.get("status")):

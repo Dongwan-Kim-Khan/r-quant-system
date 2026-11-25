@@ -63,14 +63,13 @@ def test_pre_trade_guardrails():
     assert "초과" in val_oversized["reason"]
     print(f"  - Oversized Order ($40,000 > 38% Cap): REJECTED as expected ({val_oversized['reason']})")
 
-    # 3. CASH_EXIT Macro Regime (MSI >= 75)
+    # 3. Under C-2 constitution, MSI order guardrail is removed (entry governed by SPY/QQQ)
     val_cash_exit = validate_pre_trade_guardrail(
         ticker="AMZN", price=250.0, quantity=2.0,
         total_equity=total_equity, active_holdings=mock_holdings, msi_score=80.0
     )
-    assert val_cash_exit["allowed"] is False
-    assert "CASH_EXIT" in val_cash_exit["reason"]
-    print(f"  - Macro CASH_EXIT Mode (MSI 80pt): REJECTED as expected ({val_cash_exit['reason']})")
+    assert val_cash_exit["allowed"] is True
+    print(f"  - C-2 Decoupled Mode (MSI 80pt): ALLOWED as expected ({val_cash_exit['reason']})")
     print("  -> PASSED: Pre-trade guardrail protection verified.")
 
 def test_macro_circuit_breakers():

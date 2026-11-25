@@ -32,6 +32,8 @@ from al_sangmoo.infrastructure.persistence import (
     clear_proxy_order_intent,
     get_connection,
     get_live_portfolio,
+    get_proxy_order_intents,
+    get_satellite_order_intents,
     mark_proxy_order_submitted,
     mark_satellite_order_submitted,
     record_execution_log,
@@ -75,7 +77,6 @@ from al_sangmoo.domain.risk.cash_proxy import (
     park_proceeds_after_exit,
 )
 from al_sangmoo.domain.quant.macro import fetch_spy_trend_regime
-from al_sangmoo.domain.risk.macro_guardrail import evaluate_dynamic_leverage
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,20 @@ class PortfolioGuardian:
         except Exception as e:
             logger.debug(f"[Guardian DB Update Error] {e}")
 
+    def _prune_reconciled_pending_orders(self) -> None:
+        if not self._pending_broker_orders:
+            return
+        try:
+            active_keys = {
+                f"{str(row.get('side') or '').upper()}:{str(row.get('ticker') or '').upper()}"
+                for row in (get_proxy_order_intents() + get_satellite_order_intents())
+            }
+            for k in list(self._pending_broker_orders.keys()):
+                if k not in active_keys:
+                    self._pending_broker_orders.pop(k, None)
+        except Exception:
+            pass
+
     @exit_cooldown.serialized_satellite_transition
     def _sync_check_and_execute_guardian_rules(self) -> Dict[str, Any]:
         """
@@ -324,12 +339,25 @@ class PortfolioGuardian:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.last_check_time = now_str
 
-        if default_kis_broker.is_configured() and (now_ts - self.last_sync_time > 300.0):
+        has_pending_intents = False
+        if default_kis_broker.is_configured():
+            try:
+                has_pending_intents = bool(
+                    get_proxy_order_intents() or get_satellite_order_intents()
+                )
+            except Exception:
+                has_pending_intents = False
+
+        if default_kis_broker.is_configured() and (
+            (now_ts - self.last_sync_time > 300.0)
+            or (has_pending_intents and (now_ts - self.last_sync_time > 10.0))
+        ):
             try:
                 from al_sangmoo.domain.reconciliation import check_sync
                 sync_res = check_sync(auto_calibrate=True)
                 if sync_res.get("status") == "success":
                     self.last_sync_time = now_ts
+                    self._prune_reconciled_pending_orders()
             except Exception as sync_err:
                 logger.debug(f"[Portfolio Guardian] Background check_sync skipped: {sync_err}")
 
@@ -616,7 +644,7 @@ class PortfolioGuardian:
         except Exception as sleeve_err:
             logger.warning(f"[Portfolio Guardian] Cash-proxy sleeve align failed: {sleeve_err}")
 
-        sat_checked = len([h for h in holdings if not is_proxy_ticker(str(h.get("ticker") or ""))])
+        sat_checked = len(cash_proxy.satellite_holdings(holdings))
         return {
             "status": "success",
             "timestamp": now_str,
@@ -627,22 +655,9 @@ class PortfolioGuardian:
         }
 
     def _current_leverage_mode(self) -> bool:
+        # Shared with Autopilot: one cached VIX quote and a same-session deleverage latch.
         try:
-            spy = fetch_spy_trend_regime()
-            vix = None
-            try:
-                import yfinance as yf
-                hist = yf.Ticker("^VIX").history(period="5d")
-                if hist is not None and not hist.empty:
-                    vix = float(hist["Close"].iloc[-1])
-            except Exception:
-                vix = None
-            lev = evaluate_dynamic_leverage(
-                spy_close=spy.get("spy_close"),
-                spy_sma200=spy.get("spy_sma200"),
-                vix=vix,
-            )
-            return bool(lev.get("leverage_mode"))
+            return cash_proxy.current_leverage_mode()
         except Exception:
             return False
 
@@ -666,9 +681,20 @@ class PortfolioGuardian:
         """
         if not self.is_enabled:
             return []
+        blocker = cash_proxy.satellite_entry_blocker()
+        # While Autopilot is actively freeing proxy cash, stay out of the sleeve entirely.
+        # A satellite BUY can sit unfilled for hours, so it only blocks cash-consuming actions.
+        if blocker is not None and blocker != "SATELLITE_BUY_PENDING":
+            return []
+        entry_in_progress = blocker is not None
 
         port = get_live_portfolio()
         holdings = list(port.get("holdings", []))
+        if entry_in_progress and not any(
+            str(h.get("ticker", "")).upper() == "QLD" and float(h.get("quantity") or 0.0) > 0
+            for h in holdings
+        ):
+            return []
         equity = float(port.get("total_equity_usd") or port.get("total_value") or 0.0)
         cash = float(port.get("cash_usd") or port.get("free_cash_usd") or port.get("cash") or 0.0)
         if equity <= 0:
@@ -686,7 +712,7 @@ class PortfolioGuardian:
         max_slots = MAX_SLOTS_BULL if is_bull else MAX_SLOTS_BEAR
 
         plan = build_cash_proxy_plan(
-            total_equity_usd=equity,
+            total_equity_usd=cash_proxy.session_sizing_equity(equity),
             holdings=holdings,
             cash_usd=cash,
             leverage_mode=leverage_on,
@@ -696,6 +722,10 @@ class PortfolioGuardian:
             max_slots=max_slots,
         )
         actions = list(plan.get("actions") or [])
+        if entry_in_progress:
+            # A pending satellite entry owns the idle cash: no re-parking or trims. The
+            # risk-reducing QLD deleverage still runs, since it only raises cash.
+            actions = [a for a in actions if a.get("reason") == "DELEVERAGE_TO_1X_QQQ_CORE"]
         if not actions:
             return []
 
@@ -765,11 +795,7 @@ class PortfolioGuardian:
                 owner="GUARDIAN_ALIGN",
                 exchange=resolve_order_exchange(ticker),
                 client_order_id=client_order_id,
-                baseline_quantity=sum(
-                    float(h.get("quantity") or 0.0)
-                    for h in holdings
-                    if str(h.get("ticker") or "").upper() == ticker
-                ),
+                baseline_quantity=cash_proxy._holding_qty(holdings, ticker),
             ):
                 executed.append({
                     "timestamp": now_str,
@@ -932,6 +958,8 @@ class PortfolioGuardian:
         """Buy QQQ (+ QLD if 1.5x) with satellite exit proceeds."""
         if proceeds_usd <= 0 or not self.is_enabled:
             return []
+        if cash_proxy.is_satellite_entry_in_progress():
+            return []
         leverage_on = self._current_leverage_mode()
         qqq_px = self._fetch_etf_price(CASH_PROXY_TICKER)
         qld_px = self._fetch_etf_price("QLD") if leverage_on else 0.0
@@ -973,12 +1001,9 @@ class PortfolioGuardian:
                 owner="GUARDIAN_REPARK",
                 exchange=resolve_order_exchange(ticker),
                 client_order_id=client_order_id,
-                baseline_quantity=sum(
-                    float(h.get("quantity") or 0.0)
-                    for h in (
-                        get_live_portfolio().get("holdings") or []
-                    )
-                    if str(h.get("ticker") or "").upper() == ticker
+                baseline_quantity=cash_proxy._holding_qty(
+                    get_live_portfolio().get("holdings") or [],
+                    ticker,
                 ),
             ):
                 executed.append({
