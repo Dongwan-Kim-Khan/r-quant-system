@@ -69,6 +69,33 @@ class TestFrontendAssetGraph(unittest.TestCase):
         self.assertIn("server.py", src)
         self.assertIn("localhost:8000", src)
 
+    def test_bat_launchers_are_ascii_and_poll_quietly_for_slow_cold_start(self):
+        # cmd.exe misparses UTF-8 Korean text in .bat files after "chcp 65001"
+        # (on a CP949 PC an echo line ran as a bogus command), so launchers stay
+        # ASCII and the Korean banner lives in a UTF-8 text file printed by Python.
+        for rel in ("알상무_퀀트_터미널_실행.bat", "run_terminal.bat"):
+            with open(os.path.join(PROJECT_ROOT, rel), "rb") as fh:
+                raw = fh.read()
+            non_ascii = sorted({b for b in raw if b > 0x7F})
+            self.assertEqual(non_ascii, [], f"{rel} must stay ASCII-only")
+            src = raw.decode("ascii")
+            self.assertIn("\r\n", src, f"{rel} must keep CRLF line endings")
+            # The poller must not echo every iteration, and must outlast a cold first start.
+            self.assertIn("cmd /q /c", src)
+            iterations = re.search(r"for /L %%i in \(1,1,(\d+)\)", src)
+            self.assertIsNotNone(iterations)
+            self.assertGreaterEqual(int(iterations.group(1)), 120)
+            # %ERRORLEVEL% inside a parenthesized block expands before the block runs.
+            self.assertNotIn("if %ERRORLEVEL% EQU 0 (", src)
+
+        ko = _read("알상무_퀀트_터미널_실행.bat")
+        self.assertIn("launcher_banner.ko.txt", ko)
+        # "type" writes 1024-byte chunks and the console garbles a split UTF-8 character.
+        self.assertNotIn('type "launcher_banner.ko.txt"', ko)
+        banner = _read("launcher_banner.ko.txt")
+        self.assertIn("알상무 퀀트 터미널", banner)
+        self.assertIn("STANDBY", banner)
+
 
 class TestKisQuoteTrPairing(unittest.TestCase):
     def test_live_price_hits_quotations_price_with_matching_tr(self):

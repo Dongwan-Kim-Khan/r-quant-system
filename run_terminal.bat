@@ -18,8 +18,8 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr :8000 ^| findstr LISTENING') 
 REM Unique boot token forces browser navigation without cache collision.
 set BOOT_ID=%RANDOM%%RANDOM%
 
-echo  [2] Waiting for server on port 8000 and launching browser...
-start /b "" cmd /c "for /L %%i in (1,1,45) do (netstat -ano | findstr :8000 | findstr LISTENING >nul && (start "" http://localhost:8000/?boot=%BOOT_ID% & exit /b) & ping 127.0.0.1 -n 2 >nul)"
+echo  [2] Browser opens once port 8000 is listening (waits up to ~3 min)...
+start "" /b cmd /q /c "for /L %%i in (1,1,180) do (netstat -ano | findstr :8000 | findstr LISTENING >nul && (start "" http://localhost:8000/?boot=%BOOT_ID% & exit /b) & ping 127.0.0.1 -n 2 >nul)"
 
 echo  [3] Starting FastAPI backend server...
 echo ======================================================================
@@ -30,37 +30,27 @@ echo  * Termination:   Press [Ctrl + C] or close this console window
 echo ======================================================================
 echo.
 
-REM Python path fallback: prefer local 3.13, then 3.12, then PATH python
+REM Python path fallback: prefer local 3.13, then 3.12, then PATH python.
+REM (No %ERRORLEVEL% checks inside parenthesized blocks: cmd expands them before the block runs.)
 set "PYEXE="
-if exist "C:\Users\kdw58\AppData\Local\Programs\Python\Python313\python.exe" (
-    set "PYEXE=C:\Users\kdw58\AppData\Local\Programs\Python\Python313\python.exe"
-) else if exist "C:\Users\kdw58\AppData\Local\Programs\Python\Python312\python.exe" (
-    set "PYEXE=C:\Users\kdw58\AppData\Local\Programs\Python\Python312\python.exe"
-) else if exist "%LocalAppData%\Programs\Python\Python313\python.exe" (
-    set "PYEXE=%LocalAppData%\Programs\Python\Python313\python.exe"
-) else if exist "%LocalAppData%\Programs\Python\Python312\python.exe" (
-    set "PYEXE=%LocalAppData%\Programs\Python\Python312\python.exe"
-)
+if exist "%LocalAppData%\Programs\Python\Python313\python.exe" set "PYEXE=%LocalAppData%\Programs\Python\Python313\python.exe"
+if not defined PYEXE if exist "%LocalAppData%\Programs\Python\Python312\python.exe" set "PYEXE=%LocalAppData%\Programs\Python\Python312\python.exe"
+if not defined PYEXE (where python >nul 2>&1 && set "PYEXE=python")
+if not defined PYEXE goto :no_python
 
-if defined PYEXE (
-    echo  [Python] %PYEXE%
-    "%PYEXE%" server.py
-) else (
-    where python >nul 2>&1
-    if %ERRORLEVEL% EQU 0 (
-        echo  [Python] PATH python
-        python server.py
-    ) else (
-        echo.
-        echo [ERROR] Python executable not found.
-        echo         Please install Python 3.11+ and ensure it is registered in PATH.
-        pause
-        exit /b 1
-    )
-)
-
-if %ERRORLEVEL% NEQ 0 (
+echo  [Python] %PYEXE%
+"%PYEXE%" server.py
+set "EXITCODE=%ERRORLEVEL%"
+if not "%EXITCODE%"=="0" (
     echo.
-    echo [ERROR] Server exited unexpectedly.
+    echo [ERROR] Server exited unexpectedly ^(exit code %EXITCODE%^). See the messages above.
     pause
 )
+exit /b %EXITCODE%
+
+:no_python
+echo.
+echo [ERROR] Python executable not found.
+echo         Please install Python 3.12/3.13 and ensure it is registered in PATH.
+pause
+exit /b 1
