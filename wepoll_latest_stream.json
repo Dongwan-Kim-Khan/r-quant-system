@@ -1,147 +1,125 @@
 {
-  "video_id": "68t7GAFXnP8",
-  "title": "[Vikings] Honey, we should install a nuclear power plant at your father's house\n[BuddyBuddy] Ahea...",
-  "url": "https://www.youtube.com/watch?v=68t7GAFXnP8",
+  "video_id": "2sJ6xxQu5_0",
+  "title": "[바이킹스] 다시 관뚜껑 닫는 반도체 | [버디버디] AMD 공매도 논란과 2027 투자 시나리오(하나증권 강재구 위원)",
+  "url": "https://www.youtube.com/watch?v=2sJ6xxQu5_0",
   "macro_gauges": {
     "us10y": {
-      "val": 4.961,
-      "delta": "-0.05%p",
+      "val": 4.904,
+      "live": true,
+      "delta": "-0.01%p",
       "status": "CRITICAL_BURDEN",
       "label": "미국채 10년물"
     },
     "dxy": {
-      "val": 100.1,
-      "delta": "-0.2%",
-      "status": "NEUTRAL",
+      "val": 103.91,
+      "live": true,
+      "delta": "-0.4%",
+      "status": "ELEVATED",
       "label": "달러 인덱스(DXY)"
     },
     "vix": {
-      "val": 15.49,
-      "delta": "-12.5%",
-      "status": "CALM",
+      "val": 26.36,
+      "live": true,
+      "delta": "-1.0%",
+      "status": "PANIC",
       "label": "VIX 공포지수"
     },
     "wti": {
-      "val": 99.74,
-      "delta": "-2.6%",
-      "status": "INFLATION_SHOCK",
+      "val": 80.84,
+      "live": true,
+      "delta": "+0.8%",
+      "status": "ELEVATED",
       "label": "WTI 국제유가"
     },
     "gold": {
-      "val": 4414.1,
-      "delta": "+0.6%",
+      "val": 3555.4,
+      "live": true,
+      "delta": "-2.6%",
       "status": "STABLE",
       "label": "국제 금시세"
     }
   },
   "macro_climate": {
-    "msi_score": 70.9,
+    "msi_score": 91.9,
     "msi_breakdown": {
-      "m_hard": 31.0,
+      "m_hard": 52.0,
       "m_hard_max": 60,
       "us10y_pts": 25.0,
-      "dxy_pts": 0.0,
-      "vix_pts": 0.0,
+      "dxy_pts": 6.0,
+      "vix_pts": 15.0,
       "wti_pts": 6.0,
       "m_nlp": 24.9,
       "m_nlp_max": 25,
-      "def_count": 34,
+      "def_count": 21,
       "buy_count": 0,
       "m_shock": 15.0,
       "m_shock_max": 15
     },
-    "macro_stance": "DEFENSE_HOLD",
-    "macro_stance_kr": "신규 매수 보류 / 관망·현금 유지 주간 (Orange 50~74점)",
-    "macro_headline": "[거시 게이트 0단계: 거시 위험 지수 70.9점 / 신규 매수 보류 및 관망 권고]",
-    "macro_action_directive": "거시 위험 지수(MSI 70.9점: 10년물 금리 4.639%, 유가 $80.73) 및 방송 지침상, 현재 장세는 신규 매수를 쉬어가고 관망해야 하는 장세입니다. 다만 거시 리스크 진정 시 즉시 공략할 최우선 1순위 후보 종목을 사전 선별합니다.",
+    "msi_is_risk_index": true,
+    "macro_stance": "CASH_EXIT",
+    "macro_stance_kr": "현금화 / 숏 헤지 주간 (Red 75~100점)",
+    "macro_headline": "[거시 게이트 0단계: 위험 경보 (MSI 91.9점) / 신규 매수 전면 중단 및 현금 확보]",
+    "macro_action_directive": "거시 위험 지수(MSI 91.9점: 10년물 금리 4.904%, 유가 $80.84)가 한계치를 초과했습니다. 신규 매수를 전면 금지하고 비중 축소 및 현금 확보에 집중하십시오.",
     "external_shocks": [
       "지정학적 분쟁 및 전쟁 리스크",
       "무역 분쟁 및 관세 불확실성",
       "금리 경로 및 통화정책 영향권"
     ],
-    "defense_keyword_count": 34
+    "defense_keyword_count": 21
   },
   "macro_narrative": "지정학적 분쟁 및 전쟁 리스크 / 무역 분쟁 및 관세 불확실성 / 금리 경로 및 통화정책 영향권",
   "mentioned_stocks": [
     {
-      "ticker": "NVDA",
-      "mentions": 174,
-      "pos_score": 54,
-      "neg_score": 12,
-      "net_sentiment": 42,
+      "ticker": "MRVL",
+      "mentions": 9,
+      "pos_score": 10,
+      "neg_score": 3,
+      "net_sentiment": 7,
       "host_intent": "BULLISH_RECOMMENDED",
       "intent_desc": "진행자 적극 추천 / 긍정 주목 (순환매·매수 유망)",
       "positive_reasons": [
-        "좋은",
         "기회",
-        "실적",
-        "관심"
+        "지지",
+        "실적"
       ],
       "caution_reasons": [
         "떨어"
       ],
-      "sample_context": "요. 그러니까 정도까진 아닌 거 같아요. 그러니까 뭔가 시장에서는 지켜보고 싶은게 뭔가 시장에서는 지켜보고 싶은게 뭔가 시장에서는 지켜보고 싶은게 있어요. 뭘 지켜보고 싶습니까? 있어요. 뭘 지켜보고 싶습니까? 있어요. 뭘 지켜보고 싶습니까? 당연히 엔비디아겠죠. 비디아 실적 당연히 엔비디아겠죠. 비디아 실적 당연히 엔비디아겠죠. 비디아 실적 발표를 보면서 왜 그럴까요? 발표를 보면서 왜 그럴까요? 발표를 보면서 왜 그럴까요? 엔비디아는 단순하게 한 기업의 실적 엔비디아는 단순하게 한 기업의 실적 엔비디"
+      "sample_context": "밑에 이제 또 더 무너지면은 야 이거 밑에 이거 뭐 지지선까지 이거 많이 이거 뭐 지지선까지 이거 많이 이거 뭐 지지선까지 이거 많이 없는데. 자, 그리고 뭐 나머지 없는데. 자, 그리고 뭐 나머지 없는데. 자, 그리고 뭐 나머지 기업들 인텔도 8% 마벨도 떨어지고 기업들 인텔도 8% 마벨도 떨어지고 기업들 인텔도 8% 마벨도 떨어지고 얘는 언제 올라갈지 모르겠지만 일단 얘는 언제 올라갈지 모르겠지만 일단 얘는 언제 올라갈지 모르겠지만 일단 더 들고 있긴 하지만 기회를 엿보고 더 들고 있긴 하지만 기"
     },
     {
-      "ticker": "AMZN",
+      "ticker": "INTC",
       "mentions": 6,
       "pos_score": 6,
-      "neg_score": 0,
-      "net_sentiment": 6,
+      "neg_score": 3,
+      "net_sentiment": 3,
       "host_intent": "BULLISH_RECOMMENDED",
       "intent_desc": "진행자 적극 추천 / 긍정 주목 (순환매·매수 유망)",
       "positive_reasons": [
-        "좋은",
-        "기회"
+        "기회",
+        "지지"
+      ],
+      "caution_reasons": [
+        "떨어"
+      ],
+      "sample_context": "은 야 이거 밑에 이제 또 더 무너지면은 야 이거 밑에 이거 뭐 지지선까지 이거 많이 이거 뭐 지지선까지 이거 많이 이거 뭐 지지선까지 이거 많이 없는데. 자, 그리고 뭐 나머지 없는데. 자, 그리고 뭐 나머지 없는데. 자, 그리고 뭐 나머지 기업들 인텔도 8% 마벨도 떨어지고 기업들 인텔도 8% 마벨도 떨어지고 기업들 인텔도 8% 마벨도 떨어지고 얘는 언제 올라갈지 모르겠지만 일단 얘는 언제 올라갈지 모르겠지만 일단 얘는 언제 올라갈지 모르겠지만 일단 더 들고 있긴 하지만 기회를 엿보고 더 들고 있"
+    },
+    {
+      "ticker": "ORCL",
+      "mentions": 3,
+      "pos_score": 3,
+      "neg_score": 0,
+      "net_sentiment": 3,
+      "host_intent": "BULLISH_RECOMMENDED",
+      "intent_desc": "진행자 적극 추천 / 긍정 주목 (순환매·매수 유망)",
+      "positive_reasons": [
+        "성장"
       ],
       "caution_reasons": [],
-      "sample_context": "않으셨으면 좋겠고 제일 어떻게 보면 이렇게 흔들릴 때는 좋은 어떻게 보면 이렇게 흔들릴 때는 좋은 어떻게 보면 이렇게 흔들릴 때는 좋은 종목들 있잖아요. 엔비디아, 알파벳, 종목들 있잖아요. 엔비디아, 알파벳, 종목들 있잖아요. 엔비디아, 알파벳, 아마존 이런 기업들 이런 기업들 아마존 이런 기업들 이런 기업들 아마존 이런 기업들 이런 기업들 갖다가 그냥 네포트 안에 까득까득 갖다가 그냥 네포트 안에 까득까득 갖다가 그냥 네포트 안에 까득까득 채워갈 수 있는 좋은 기회라 보시면 채워갈 수 있는 좋은"
+      "sample_context": "가 부채와 금리와 해결해야 될 문제가 부채와 금리와 성장의요 세 개의 고리인 거 같아요. 성장의요 세 개의 고리인 거 같아요. 성장의요 세 개의 고리인 거 같아요. 어, 최근에 CDS 프리미어 어, 최근에 CDS 프리미어 어, 최근에 CDS 프리미어 오라클입니다. 음. 이때도 야, 오라클입니다. 음. 이때도 야, 오라클입니다. 음. 이때도 야, 어떡하냐? 야, 이거 뭐야? 했다가 어떡하냐? 야, 이거 뭐야? 했다가 어떡하냐? 야, 이거 뭐야? 했다가 야, 이건 뭐야? 여기까지 올라갔어, 야, 이건 뭐야"
     },
     {
       "ticker": "GOOGL",
-      "mentions": 9,
-      "pos_score": 4,
-      "neg_score": 0,
-      "net_sentiment": 4,
-      "host_intent": "BULLISH_RECOMMENDED",
-      "intent_desc": "진행자 적극 추천 / 긍정 주목 (순환매·매수 유망)",
-      "positive_reasons": [
-        "좋은",
-        "기회"
-      ],
-      "caution_reasons": [],
-      "sample_context": "대해서 너무 흔들리지 않으셨으면 좋겠고 제일 흔들리지 않으셨으면 좋겠고 제일 흔들리지 않으셨으면 좋겠고 제일 어떻게 보면 이렇게 흔들릴 때는 좋은 어떻게 보면 이렇게 흔들릴 때는 좋은 어떻게 보면 이렇게 흔들릴 때는 좋은 종목들 있잖아요. 엔비디아, 알파벳, 종목들 있잖아요. 엔비디아, 알파벳, 종목들 있잖아요. 엔비디아, 알파벳, 아마존 이런 기업들 이런 기업들 아마존 이런 기업들 이런 기업들 아마존 이런 기업들 이런 기업들 갖다가 그냥 네포트 안에 까득까득 갖다가 그냥 네포트 안에 까득까득 갖다가"
-    },
-    {
-      "ticker": "005930.KS",
-      "mentions": 3,
-      "pos_score": 3,
-      "neg_score": 2,
-      "net_sentiment": 1,
-      "host_intent": "BULLISH_RECOMMENDED",
-      "intent_desc": "진행자 적극 추천 / 긍정 주목 (순환매·매수 유망)",
-      "positive_reasons": [
-        "좋다"
-      ],
-      "caution_reasons": [
-        "안 좋"
-      ],
-      "sample_context": "얘기가 되는 거고 수요가 안 좋다는 얘긴 되는 거고 수요가 안 좋다는 얘긴 되는 거고 수요가 안 좋다는 얘긴 거고이 산업이 끝난다는 얘긴 건데 거고이 산업이 끝난다는 얘긴 건데 거고이 산업이 끝난다는 얘긴 건데 지금 지금 지금 &gt;&gt; 그러면 삼성전자 SK닉스가 먼저 &gt;&gt; 그러면 삼성전자 SK닉스가 먼저 &gt;&gt; 그러면 삼성전자 SK닉스가 먼저 반응이 옵니까? M비디어가 먼저 반응이 옵니까? M비디어가 먼저 반응이 옵니까? M비디어가 먼저 반응이 옵니까? 구조상 반응이 옵니까?"
-    },
-    {
-      "ticker": "META",
-      "mentions": 6,
-      "pos_score": 0,
-      "neg_score": 0,
-      "net_sentiment": 0,
-      "host_intent": "NEUTRAL_WATCH",
-      "intent_desc": "진행자 단순 언급 / 수급 관망",
-      "positive_reasons": [],
-      "caution_reasons": [],
-      "sample_context": ""
-    },
-    {
-      "ticker": "MU",
       "mentions": 3,
       "pos_score": 0,
       "neg_score": 0,
@@ -153,26 +131,20 @@
       "sample_context": ""
     },
     {
-      "ticker": "AMD",
-      "mentions": 27,
-      "pos_score": 9,
-      "neg_score": 10,
-      "net_sentiment": -1,
+      "ticker": "000660.KS",
+      "mentions": 3,
+      "pos_score": 0,
+      "neg_score": 0,
+      "net_sentiment": 0,
       "host_intent": "NEUTRAL_WATCH",
       "intent_desc": "진행자 단순 언급 / 수급 관망",
-      "positive_reasons": [
-        "매수",
-        "반등"
-      ],
-      "caution_reasons": [
-        "빠지",
-        "조정"
-      ],
-      "sample_context": "2.19% 상승했고 어, 최근에 좀 2.19% 상승했고 어, 최근에 좀 2.19% 상승했고 어, 최근에 좀 빠졌어. 7거래일 동안 빠지다가 오늘 빠졌어. 7거래일 동안 빠지다가 오늘 빠졌어. 7거래일 동안 빠지다가 오늘 반등 준 겁니다. 아, 그리고 AMD 반등 준 겁니다. 아, 그리고 AMD 반등 준 겁니다. 아, 그리고 AMD 4.9%, 마벨 4% 꼭 내가 집은 4.9%, 마벨 4% 꼭 내가 집은 4.9%, 마벨 4% 꼭 내가 집은 것들만 잘 가는 아, 희한한 상황이 것들만 잘 가는 아, 희한한 상"
+      "positive_reasons": [],
+      "caution_reasons": [],
+      "sample_context": ""
     },
     {
-      "ticker": "MSFT",
-      "mentions": 3,
+      "ticker": "TSLA",
+      "mentions": 24,
       "pos_score": 0,
       "neg_score": 1,
       "net_sentiment": -1,
@@ -180,13 +152,30 @@
       "intent_desc": "진행자 단순 언급 / 수급 관망",
       "positive_reasons": [],
       "caution_reasons": [
-        "힘들"
+        "하락"
       ],
-      "sample_context": "얘기를 하고 있는 같은 방향을 지금 얘기를 하고 있는 같은 방향을 지금 얘기를 하고 있는 거예요. 거예요. 거예요. &gt;&gt; 뭐 제가 이제 마이크로소프트 사회를 &gt;&gt; 뭐 제가 이제 마이크로소프트 사회를 &gt;&gt; 뭐 제가 이제 마이크로소프트 사회를 가져오긴 했지만은 결론적으로 비용이 가져오긴 했지만은 결론적으로 비용이 가져오긴 했지만은 결론적으로 비용이 높아지면은 자기 자본으로 하기 높아지면은 자기 자본으로 하기 높아지면은 자기 자본으로 하기 힘들어진 상이 발생한다는 거죠. 힘들어진 상"
+      "sample_context": "X는 -5% 하락했습니다. 음. 그거 별개로. 자, 그러나 음. 그거 별개로. 자, 그러나 음. 그거 별개로. 자, 그러나 저래나 뭐 이렇게 됐는데 어 제가 저래나 뭐 이렇게 됐는데 어 제가 저래나 뭐 이렇게 됐는데 어 제가 어제 어제 어제 요즘에 테슬라 있잖아요. 테슬라의 그 요즘에 테슬라 있잖아요. 테슬라의 그 요즘에 테슬라 있잖아요. 테슬라의 그 FSD 보게 되면 여기 앞에 화면 FSD 보게 되면 여기 앞에 화면 FSD 보게 되면 여기 앞에 화면 이렇게 있잖아. 테슬라. 거기 보면은 이렇게 있잖"
     },
     {
-      "ticker": "AAPL",
-      "mentions": 18,
+      "ticker": "MU",
+      "mentions": 12,
+      "pos_score": 3,
+      "neg_score": 4,
+      "net_sentiment": -1,
+      "host_intent": "NEUTRAL_WATCH",
+      "intent_desc": "진행자 단순 언급 / 수급 관망",
+      "positive_reasons": [
+        "실적"
+      ],
+      "caution_reasons": [
+        "우려",
+        "하락"
+      ],
+      "sample_context": "너무 급하게 올라갔어. 그죠? 자, 오늘 또 시장 이야기를 자, 오늘 또 시장 이야기를 자, 오늘 또 시장 이야기를 해야겠죠? 자, 오늘 이제 델에 대한 해야겠죠? 자, 오늘 이제 델에 대한 해야겠죠? 자, 오늘 이제 델에 대한 실적 발표도 나왔고 마이크론에 대해서 실적 발표도 나왔고 마이크론에 대해서 실적 발표도 나왔고 마이크론에 대해서 투자하게 하향 소식이 나와습니다. 투자하게 하향 소식이 나와습니다. 투자하게 하향 소식이 나와습니다. 자, 나오게 되면서 반도체 뭐 자, 나오게 되면서 반도체 뭐 자"
+    },
+    {
+      "ticker": "AMZN",
+      "mentions": 27,
       "pos_score": 0,
       "neg_score": 3,
       "net_sentiment": -3,
@@ -194,12 +183,12 @@
       "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
       "positive_reasons": [],
       "caution_reasons": [
-        "우려"
+        "하락"
       ],
-      "sample_context": "있을 어, 여러 가지 시장에서 우려도 있을 어, 여러 가지 시장에서 우려도 있을 것이고 예. 보시면 것이고 예. 보시면 것이고 예. 보시면 하여튼 뭐 그런 부분이 있겠죠, 하여튼 뭐 그런 부분이 있겠죠, 하여튼 뭐 그런 부분이 있겠죠, 결국에. 자, 애플입니다. 자, 결국에. 자, 애플입니다. 자, 결국에. 자, 애플입니다. 자, 저는요. 저 애플이 예전에 한번 그 저는요. 저 애플이 예전에 한번 그 저는요. 저 애플이 예전에 한번 그 오픈 클로우가 나오게 되면서 오픈 클로우가 나오게 되면서 오픈 클"
+      "sample_context": "지금. 예. 그죠? 자, 여기도 보시면 될까? 아마존, 스페이스 X 보시면 될까? 아마존, 스페이스 X 보시면 될까? 아마존, 스페이스 X 스페이스엑스 여기 있고. 자, 그 스페이스엑스 여기 있고. 자, 그 스페이스엑스 여기 있고. 자, 그 외에 뭐 아마존이나 좀 이렇게 전부 외에 뭐 아마존이나 좀 이렇게 전부 외에 뭐 아마존이나 좀 이렇게 전부 다 이렇게 통통 튀는 모습이 최근에 다 이렇게 통통 튀는 모습이 최근에 다 이렇게 통통 튀는 모습이 최근에 좀 나오다 보니까 시장이 하락하게 좀 나오다 보니까"
     },
     {
-      "ticker": "000660.KS",
+      "ticker": "005930.KS",
       "mentions": 6,
       "pos_score": 0,
       "neg_score": 3,
@@ -208,39 +197,111 @@
       "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
       "positive_reasons": [],
       "caution_reasons": [
-        "떨어"
+        "위험"
       ],
-      "sample_context": "쉽진 않아요. 가격이 떨어지는 건 쉽진 않아요. 사실 비디아 가격 떨어진다는 얘기는 사실 비디아 가격 떨어진다는 얘기는 사실 비디아 가격 떨어진다는 얘기는 &gt;&gt; 예 &gt;&gt; 예 &gt;&gt; 예 &gt;&gt; 어 우리는 삼성주자 하이닉스 하면 안 &gt;&gt; 어 우리는 삼성주자 하이닉스 하면 안 &gt;&gt; 어 우리는 삼성주자 하이닉스 하면 안 된다는 얘기죠. 된다는 얘기죠. 된다는 얘기죠. &gt;&gt; 어 &gt;&gt; 어 &gt;&gt; 어 &gt;&gt; 그죠. ["
+      "sample_context": "과인 공급 있는 상황이다. 메모리 과인 공급 위험이이 이런 것들 어떤 어 투자 위험이이 이런 것들 어떤 어 투자 위험이이 이런 것들 어떤 어 투자 의견이 좀 나오게 되면은 오늘 또 의견이 좀 나오게 되면은 오늘 또 의견이 좀 나오게 되면은 오늘 또 삼성전자 S캐닉스도 좀 약간 영향을 삼성전자 S캐닉스도 좀 약간 영향을 삼성전자 S캐닉스도 좀 약간 영향을 일부 좀 받지 않을까 생각이 듭니다. 일부 좀 받지 않을까 생각이 듭니다. 일부 좀 받지 않을까 생각이 듭니다. 자, 이제 골드만 삭스에서 나왔던이 자"
+    },
+    {
+      "ticker": "V",
+      "mentions": 9,
+      "pos_score": 0,
+      "neg_score": 4,
+      "net_sentiment": -4,
+      "host_intent": "BEARISH_CAUTION",
+      "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
+      "positive_reasons": [],
+      "caution_reasons": [
+        "빠지"
+      ],
+      "sample_context": "아니에요. 절대 아니고 이렇게 급격하게 빠지고 급등을 했지만 이렇게 급격하게 빠지고 급등을 했지만 이렇게 급격하게 빠지고 급등을 했지만 뭐 물론 이렇게 갔으면 좋겠지. 나도 뭐 물론 이렇게 갔으면 좋겠지. 나도 뭐 물론 이렇게 갔으면 좋겠지. 나도 V자를 그냥 이걸로 갔으면 좋겠지. V자를 그냥 이걸로 갔으면 좋겠지. V자를 그냥 이걸로 갔으면 좋겠지. 이걸로이 V자로 갔으면 좋겠지만 이걸로이 V자로 갔으면 좋겠지만 이걸로이 V자로 갔으면 좋겠지만 요걸로 요렇게 됐다가 어느 정도요 요걸로 요렇게"
+    },
+    {
+      "ticker": "META",
+      "mentions": 12,
+      "pos_score": 0,
+      "neg_score": 6,
+      "net_sentiment": -6,
+      "host_intent": "BEARISH_CAUTION",
+      "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
+      "positive_reasons": [],
+      "caution_reasons": [
+        "매도",
+        "우려"
+      ],
+      "sample_context": "제로 이제 어제 같은 경우도 그 얘기가 나왔더라고요. 이제 신주 그 얘기가 나왔더라고요. 이제 신주 그 얘기가 나왔더라고요. 이제 신주 발행 관련된 우려가 있는데 발행 관련된 우려가 있는데 발행 관련된 우려가 있는데 &gt;&gt; 아, 오픈 AI랑 메타죠. &gt;&gt; 아, 오픈 AI랑 메타죠. &gt;&gt; 아, 오픈 AI랑 메타죠. &gt;&gt; 음, 맞아요. 그거 관련돼서이 그거에 &gt;&gt; 음, 맞아요. 그거 관련돼서이 그거에 &gt;&gt; 음, 맞아요. 그거 관련돼서이 그거에"
+    },
+    {
+      "ticker": "AMD",
+      "mentions": 54,
+      "pos_score": 8,
+      "neg_score": 18,
+      "net_sentiment": -10,
+      "host_intent": "BEARISH_CAUTION",
+      "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
+      "positive_reasons": [
+        "지지",
+        "좋은"
+      ],
+      "caution_reasons": [
+        "매도",
+        "우려",
+        "하락"
+      ],
+      "sample_context": "거 같습니다. 엔비디아가 지금 거 같습니다. 엔비디아가 지금 거 같습니다. 엔비디아가 지금 -5.86% -5.86% -5.86% 하락했습니다. 마이크론 -10.9% 하락했습니다. 마이크론 -10.9% 하락했습니다. 마이크론 -10.9% 하락했습니다. AMD 거의 9% 때 하락했습니다. AMD 거의 9% 때 하락했습니다. AMD 거의 9% 때 하락을 했고 아 요거 지금 마진 우선 하락을 했고 아 요거 지금 마진 우선 하락을 했고 아 요거 지금 마진 우선 이제 제 개인적인 개인적으로 요거 이제 제 개인적인"
+    },
+    {
+      "ticker": "NVDA",
+      "mentions": 36,
+      "pos_score": 2,
+      "neg_score": 16,
+      "net_sentiment": -14,
+      "host_intent": "BEARISH_CAUTION",
+      "intent_desc": "진행자 주의 / 하락 우려 (리스크 경고)",
+      "positive_reasons": [
+        "실적"
+      ],
+      "caution_reasons": [
+        "매도",
+        "우려",
+        "하락"
+      ],
+      "sample_context": "마이크론에 대해서 실적 발표도 나왔고 마이크론에 대해서 투자하게 하향 소식이 나와습니다. 투자하게 하향 소식이 나와습니다. 투자하게 하향 소식이 나와습니다. 자, 나오게 되면서 반도체 뭐 자, 나오게 되면서 반도체 뭐 자, 나오게 되면서 반도체 뭐 엔비디아에 대한 우려 자, 요런 것들 엔비디아에 대한 우려 자, 요런 것들 엔비디아에 대한 우려 자, 요런 것들 예, 이거 빨리 넘길게요. 예, 예, 이거 빨리 넘길게요. 예, 예, 이거 빨리 넘길게요. 예, 죄송합니다. 음, 어제 건데 아, 죄송합니다. 음"
     }
   ],
   "bullish_stream_tickers": [
-    "NVDA",
-    "AMZN",
-    "GOOGL",
-    "005930.KS"
+    "MRVL",
+    "INTC",
+    "ORCL"
   ],
   "neutral_stream_tickers": [
-    "META",
-    "MU",
-    "AMD",
-    "MSFT"
+    "GOOGL",
+    "000660.KS",
+    "TSLA",
+    "MU"
   ],
   "bearish_stream_tickers": [
-    "AAPL",
-    "000660.KS"
+    "AMZN",
+    "005930.KS",
+    "V",
+    "META",
+    "AMD",
+    "NVDA"
   ],
   "live_stream_tickers": [
-    "NVDA",
-    "AMZN",
+    "MRVL",
+    "INTC",
+    "ORCL",
     "GOOGL",
-    "005930.KS",
-    "META",
+    "000660.KS",
+    "TSLA",
     "MU",
+    "AMZN",
+    "005930.KS",
+    "V",
+    "META",
     "AMD",
-    "MSFT",
-    "AAPL",
-    "000660.KS"
+    "NVDA"
   ],
-  "transcript_char_count": 166512,
-  "fetched_at": "2026-08-26 15:48:22"
+  "transcript_char_count": 180810,
+  "fetched_at": "2026-11-25 12:30:35"
 }
