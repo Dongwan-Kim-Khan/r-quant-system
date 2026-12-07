@@ -55,8 +55,6 @@ from al_sangmoo.core.constants import (
     MAX_SLOTS_BEAR,
     MAX_SLOTS_BULL,
     TRAILING_ACTIVATE_PCT,
-    derive_eod_stop_price,
-    derive_emergency_stop_price,
     derive_stop_price,
     derive_target_price,
     derive_partial_tp_price,
@@ -65,15 +63,12 @@ from al_sangmoo.domain.risk import cash_proxy, exit_cooldown
 from al_sangmoo.domain.risk.exchange_router import resolve_order_exchange
 from al_sangmoo.domain.risk.trailing_stop import (
     ATR_TRAIL_MULT,
-    HARD_STOP_PCT,
-    TRAILING_ACTIVATE_PCT,
     evaluate_guardian_exit,
     fetch_trailing_snapshot,
     format_holding_advice,
 )
 from al_sangmoo.domain.risk.cash_proxy import (
     build_cash_proxy_plan,
-    is_proxy_ticker,
     park_proceeds_after_exit,
 )
 from al_sangmoo.domain.quant.macro import fetch_spy_trend_regime

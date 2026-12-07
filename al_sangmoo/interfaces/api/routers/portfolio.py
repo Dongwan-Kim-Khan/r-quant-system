@@ -342,7 +342,7 @@ async def sell_stock(position_id: int, order: SellOrder):
                         await hub.broadcast("portfolio_update", p_data)
                         return {
                             "status": "success",
-                            "message": f"증권사 실계좌에서 이미 매도 완료된 종목입니다. 로컬 장부를 체결 완료로 동기화했습니다.",
+                            "message": "증권사 실계좌에서 이미 매도 완료된 종목입니다. 로컬 장부를 체결 완료로 동기화했습니다.",
                             "broker_message": "Position already 0 on broker"
                         }
                     if b_qty < qty:

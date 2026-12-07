@@ -2,11 +2,17 @@
 Macro Stance Index 2.0 (MSI 2.0) Regime Calculation Engine.
 Single Source of Truth (SSOT) for Macro Gauges, NLP Sentiment, and Stance Classification.
 """
-from typing import Dict, Any, List, Optional
-import re
+from typing import Dict, Any, List, Optional, Sequence, Tuple
 import time
-from al_sangmoo.core.constants import MACRO_DEFENSE_KEYWORDS, EXTERNAL_SHOCK_KEYWORDS
+from al_sangmoo.core.constants import (
+    MACRO_DEFENSE_KEYWORDS,
+    MAX_SLOTS_BEAR,
+    MAX_SLOTS_BULL,
+    SLOT_WEIGHTS_BEAR,
+    SLOT_WEIGHTS_BULL,
+)
 from al_sangmoo.core.feature_flags import use_stream_sentiment
+from al_sangmoo.core.frames import flatten_price_columns
 
 # MSI 2.0 is a RISK index (0-100): higher score = more danger, fewer new buys.
 # Never invert this polarity (do not treat high MSI as bullish).
@@ -15,6 +21,33 @@ MSI_SELECTIVE_BUY_MAX = 50.0    # [30, 50) SELECTIVE_BUY
 MSI_DEFENSE_HOLD_MAX = 75.0     # [50, 75) DEFENSE_HOLD
 # >= 75.0 CASH_EXIT
 MSI_DEFAULT_SCORE = 50.0
+
+# M_hard gauge scoring: (threshold, points), highest threshold first. A gauge scores the
+# points of the first threshold it reaches, otherwise 0. Maxima: 25 + 15 + 10 + 10 = 60.
+US10Y_TIERS = ((4.50, 25.0), (4.30, 18.0), (4.10, 10.0), (3.90, 4.0))   # ^TNX
+VIX_TIERS = ((25.0, 15.0), (20.0, 10.0), (16.0, 5.0))                   # ^VIX
+WTI_TIERS = ((85.0, 10.0), (80.0, 6.0), (75.0, 3.0))                    # CL=F
+DXY_TIERS = ((105.0, 10.0), (103.0, 6.0), (100.0, 2.0))                 # DX-Y.NYB
+
+M_NLP_MAX = 25.0
+M_SHOCK_MAX = 15.0
+NLP_BUY_KEYWORDS = ('눌림목', '매수 기회', '담아야', '모아가야', '분할 매수', '순환매 진입', '우상향')
+NLP_TITLE_DEFENSE_KEYWORDS = ('쫄아있는', '금리', '하락', '위기', '붕괴', '경고', '리스크', '조심', '전쟁', '부채')
+
+# M_shock rules: (display label, keywords, points).
+_WAR_TERMS = ("전쟁", "지정학", "중동", "우크라", "이란", "대만", "WAR", "CONFLICT")
+_TRADE_TERMS = ("관세", "무역", "트럼프", "보복", "TARIFF", "TRADE")
+_RATE_TERMS = ("금리", "연준", "FOMC", "파월", "국채", "INTEREST", "FED", "RATE")
+_TEXT_SHOCK_RULES = (
+    ("지정학적 분쟁 및 전쟁 리스크", _WAR_TERMS, 6.0),
+    ("무역 분쟁 및 관세 불확실성", _TRADE_TERMS, 4.0),
+    ("금리 경로 및 통화정책 영향권", _RATE_TERMS, 5.0),
+)
+# Already-named shocks also count "인플레이션" toward the rate category.
+_NAMED_SHOCK_RULES = _TEXT_SHOCK_RULES[:2] + (
+    (_TEXT_SHOCK_RULES[2][0], _RATE_TERMS + ("인플레이션",), _TEXT_SHOCK_RULES[2][2]),
+)
+_DEFAULT_SHOCK_LABELS = ["금리 경로 및 통화정책 영향권", "지정학적 리스크"]
 
 _SPY_REGIME_CACHE: Dict[str, Any] = {}
 _SPY_REGIME_TTL_SEC = 3600.0
@@ -48,6 +81,14 @@ def is_defense_or_worse(msi_score: float) -> bool:
     return float(msi_score) >= MSI_SELECTIVE_BUY_MAX
 
 
+def gauge_value(gauges: Dict[str, Any], key: str, default: float) -> float:
+    """Numeric reading of one macro gauge ({"val": ...}); `default` when the gauge is absent."""
+    gauge = gauges.get(key)
+    if isinstance(gauge, dict):
+        return float(gauge.get("val", default))
+    return default
+
+
 def _with_sentiment(score: float) -> float:
     if not use_stream_sentiment():
         return float(score)
@@ -76,6 +117,16 @@ def extract_msi_score(macro_info: Optional[Dict[str, Any]] = None, default: floa
     return _with_sentiment(default)
 
 
+def _download_daily_close(ticker: str, period: str):
+    """Unadjusted daily closes from Yahoo, or None when nothing came back."""
+    import yfinance as yf
+    raw = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=False)
+    if raw is None or raw.empty:
+        return None
+    flatten_price_columns(raw)
+    return raw["Close"].dropna()
+
+
 def fetch_spy_trend_regime() -> Dict[str, Any]:
     """Cached SPY vs SMA200 snapshot. Network failure returns {}."""
     now = time.time()
@@ -83,15 +134,8 @@ def fetch_spy_trend_regime() -> Dict[str, Any]:
     if cached and (now - cached.get("ts", 0)) < _SPY_REGIME_TTL_SEC:
         return dict(cached.get("data") or {})
     try:
-        import pandas as pd
-        import yfinance as yf
-        raw = yf.download("SPY", period="18mo", interval="1d", progress=False, auto_adjust=False)
-        if raw is None or raw.empty:
-            return {}
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        close = raw["Close"].dropna()
-        if len(close) < 30:
+        close = _download_daily_close("SPY", "18mo")
+        if close is None or len(close) < 30:
             return {}
         sma_series = close.rolling(window=200, min_periods=30).mean()
         sma200 = sma_series.iloc[-1]
@@ -127,15 +171,8 @@ def fetch_qqq_trend_regime() -> Dict[str, Any]:
     if cached and (now - cached.get("ts", 0)) < _QQQ_REGIME_TTL_SEC:
         return dict(cached.get("data") or {})
     try:
-        import pandas as pd
-        import yfinance as yf
-        raw = yf.download("QQQ", period="6mo", interval="1d", progress=False, auto_adjust=False)
-        if raw is None or raw.empty:
-            return {}
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        close = raw["Close"].dropna()
-        if len(close) < 20:
+        close = _download_daily_close("QQQ", "6mo")
+        if close is None or len(close) < 20:
             return {}
         sma20 = close.rolling(window=20, min_periods=20).mean().iloc[-1]
         last = float(close.iloc[-1])
@@ -183,13 +220,6 @@ def resolve_capital_regime(
         is_bull = not is_defense_or_worse(score)
         source = "msi_fallback_lt_50"
 
-    from al_sangmoo.core.constants import (
-        MAX_SLOTS_BEAR,
-        MAX_SLOTS_BULL,
-        SLOT_WEIGHTS_BEAR,
-        SLOT_WEIGHTS_BULL,
-    )
-
     weights = list(SLOT_WEIGHTS_BULL if is_bull else SLOT_WEIGHTS_BEAR)
     return {
         "is_bull_regime": bool(is_bull),
@@ -203,6 +233,101 @@ def resolve_capital_regime(
         "spy_sma200": float(spy_sma200) if has_spy else None,
         "regime_source": source,
     }
+
+
+def _tier_points(value: float, tiers: Sequence[Tuple[float, float]]) -> float:
+    for threshold, points in tiers:
+        if value >= threshold:
+            return points
+    return 0.0
+
+
+def _score_nlp(
+    nlp_points: Optional[float],
+    transcript: str,
+    title: str,
+    defense_count: int,
+    buy_count: int,
+) -> Tuple[float, int, int]:
+    """M_nlp (0-25) plus the defense/buy keyword counts it was scored from."""
+    if nlp_points is not None:
+        return min(M_NLP_MAX, max(0.0, round(float(nlp_points), 1))), defense_count, buy_count
+
+    if transcript:
+        defense_count = sum(transcript.count(kw) for kw in MACRO_DEFENSE_KEYWORDS)
+        buy_count = sum(transcript.count(kw) for kw in NLP_BUY_KEYWORDS)
+        if len(transcript) > 500:
+            m_nlp = round(25.0 * (defense_count / (defense_count + buy_count + 0.1)), 1)
+            return min(M_NLP_MAX, max(0.0, m_nlp)), defense_count, buy_count
+        # Too short to count keywords reliably: fall back to the broadcast title.
+        title_defense = any(k in title for k in NLP_TITLE_DEFENSE_KEYWORDS)
+        return (16.0 if title_defense else 8.0), defense_count, buy_count
+
+    total_tokens = defense_count + buy_count
+    if total_tokens > 0:
+        def_ratio = defense_count / (total_tokens + 0.1)
+        return min(M_NLP_MAX, max(0.0, round(def_ratio * 25.0, 1))), defense_count, buy_count
+    return 12.5, defense_count, buy_count
+
+
+def _score_shocks(matched_shocks: Optional[List[str]], combined_text: str) -> Tuple[float, List[str]]:
+    """M_shock (0-15) and the shock labels that produced it."""
+    m_shock = 0.0
+    external_shocks: List[str] = []
+
+    if matched_shocks is not None:
+        external_shocks = list(matched_shocks)
+        shock_text = " ".join(matched_shocks)
+        category_points = [
+            points for _label, terms, points in _NAMED_SHOCK_RULES
+            if any(k in shock_text for k in terms)
+        ]
+        if category_points:
+            for points in category_points:
+                m_shock += points
+        else:
+            # Unrecognised shock names still count, 5 points each.
+            m_shock = len(matched_shocks) * 5.0
+    elif combined_text:
+        for label, terms, points in _TEXT_SHOCK_RULES:
+            if any(k in combined_text for k in terms):
+                external_shocks.append(label)
+                m_shock += points
+
+    return min(M_SHOCK_MAX, round(m_shock, 1)), external_shocks
+
+
+def _stance_narrative(
+    macro_stance: str,
+    total_msi: float,
+    us10y_val: float,
+    vix_val: float,
+    wti_val: float,
+) -> Tuple[str, str, str]:
+    """(Korean stance label, headline, action directive) for a stance."""
+    if macro_stance == "CASH_EXIT":
+        return (
+            "현금화 / 숏 헤지 주간 (Red 75~100점)",
+            f"[거시 게이트 0단계: 위험 경보 (MSI {total_msi}점) / 신규 매수 전면 중단 및 현금 확보]",
+            f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, 유가 ${wti_val})가 한계치를 초과했습니다. 신규 매수를 전면 금지하고 비중 축소 및 현금 확보에 집중하십시오.",
+        )
+    if macro_stance == "DEFENSE_HOLD":
+        return (
+            "신규 매수 보류 / 관망·현금 유지 주간 (Orange 50~74점)",
+            f"[거시 게이트 0단계: 거시 위험 지수 {total_msi}점 / 신규 매수 보류 및 관망 권고]",
+            f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, 유가 ${wti_val}) 및 방송 지침상, 현재 장세는 신규 매수를 쉬어가고 관망해야 하는 장세입니다. 다만 거시 리스크 진정 시 즉시 공략할 최우선 1순위 후보 종목을 사전 선별합니다.",
+        )
+    if macro_stance == "SELECTIVE_BUY":
+        return (
+            "선별적 눌림목 분할 매수 주간 (Yellow 30~49점)",
+            f"[거시 게이트 0단계: 거시 중립 (MSI {total_msi}점) / 선별적 눌림목 매수 유효]",
+            f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, VIX {vix_val})가 중립 범위에 위치합니다. 26일 기준선 지지가 확인된 주도 종목에 한하여 소액 분할 매수가 유효합니다.",
+        )
+    return (
+        "최적 매수 기후 / 적극 분할 매수 주간 (Green 0~29점)",
+        f"[거시 게이트 0단계: 최적 매수 기후 (MSI {total_msi}점) / 적극 분할 매수 가능]",
+        "거시 지표가 매우 우호적입니다. 17년 퀀트 합격 종목을 적극적으로 포트폴리오에 편입하십시오.",
+    )
 
 
 def evaluate_macro_stance(
@@ -228,132 +353,27 @@ def evaluate_macro_stance(
     combined_text = (title + " " + transcript).upper() if (title or transcript) else ""
 
     # 1. Financial Macro Hard Gauges (M_hard: max 60.0 pts)
-    us10y_val = float(gauges.get("us10y", {}).get("val", 4.0)) if isinstance(gauges.get("us10y"), dict) else 4.0
-    vix_val = float(gauges.get("vix", {}).get("val", 15.0)) if isinstance(gauges.get("vix"), dict) else 15.0
-    wti_val = float(gauges.get("wti", {}).get("val", 75.0)) if isinstance(gauges.get("wti"), dict) else 75.0
-    dxy_val = float(gauges.get("dxy", {}).get("val", 100.0)) if isinstance(gauges.get("dxy"), dict) else 100.0
+    us10y_val = gauge_value(gauges, "us10y", 4.0)
+    vix_val = gauge_value(gauges, "vix", 15.0)
+    wti_val = gauge_value(gauges, "wti", 75.0)
+    dxy_val = gauge_value(gauges, "dxy", 100.0)
 
-    # 1.1 US 10Y Treasury Yield (^TNX, Max 25.0 pts)
-    if us10y_val >= 4.50:
-        us10y_pts = 25.0
-    elif us10y_val >= 4.30:
-        us10y_pts = 18.0
-    elif us10y_val >= 4.10:
-        us10y_pts = 10.0
-    elif us10y_val >= 3.90:
-        us10y_pts = 4.0
-    else:
-        us10y_pts = 0.0
-
-    # 1.2 VIX Fear & Volatility Index (^VIX, Max 15.0 pts)
-    if vix_val >= 25.0:
-        vix_pts = 15.0
-    elif vix_val >= 20.0:
-        vix_pts = 10.0
-    elif vix_val >= 16.0:
-        vix_pts = 5.0
-    else:
-        vix_pts = 0.0
-
-    # 1.3 WTI Crude Oil (CL=F, Max 10.0 pts)
-    if wti_val >= 85.0:
-        wti_pts = 10.0
-    elif wti_val >= 80.0:
-        wti_pts = 6.0
-    elif wti_val >= 75.0:
-        wti_pts = 3.0
-    else:
-        wti_pts = 0.0
-
-    # 1.4 Dollar Index DXY (DX-Y.NYB, Max 10.0 pts)
-    if dxy_val >= 105.0:
-        dxy_pts = 10.0
-    elif dxy_val >= 103.0:
-        dxy_pts = 6.0
-    elif dxy_val >= 100.0:
-        dxy_pts = 2.0
-    else:
-        dxy_pts = 0.0
-
+    us10y_pts = _tier_points(us10y_val, US10Y_TIERS)
+    vix_pts = _tier_points(vix_val, VIX_TIERS)
+    wti_pts = _tier_points(wti_val, WTI_TIERS)
+    dxy_pts = _tier_points(dxy_val, DXY_TIERS)
     m_hard = round(us10y_pts + vix_pts + wti_pts + dxy_pts, 1)
 
     # 2. Host Spoken NLP Directive Sentiment (M_nlp: max 25.0 pts)
-    if nlp_points is not None:
-        m_nlp = min(25.0, max(0.0, round(float(nlp_points), 1)))
-    elif transcript:
-        calc_def_count = sum(transcript.count(kw) for kw in MACRO_DEFENSE_KEYWORDS)
-        calc_buy_count = sum(transcript.count(kw) for kw in ['눌림목', '매수 기회', '담아야', '모아가야', '분할 매수', '순환매 진입', '우상향'])
-        defense_count = calc_def_count
-        buy_count = calc_buy_count
-        
-        if len(transcript) > 500:
-            m_nlp = round(25.0 * (defense_count / (defense_count + buy_count + 0.1)), 1)
-            m_nlp = min(25.0, max(0.0, m_nlp))
-        else:
-            title_defense = any(k in title for k in ['쫄아있는', '금리', '하락', '위기', '붕괴', '경고', '리스크', '조심', '전쟁', '부채'])
-            m_nlp = 16.0 if title_defense else 8.0
-    else:
-        total_tokens = defense_count + buy_count
-        if total_tokens > 0:
-            def_ratio = defense_count / (total_tokens + 0.1)
-            m_nlp = min(25.0, max(0.0, round(def_ratio * 25.0, 1)))
-        else:
-            m_nlp = 12.5
+    m_nlp, defense_count, buy_count = _score_nlp(nlp_points, transcript, title, defense_count, buy_count)
 
     # 3. Geopolitical & External Shock Factor (M_shock: max 15.0 pts)
-    external_shocks: List[str] = []
-    m_shock = 0.0
-
-    if matched_shocks is not None:
-        external_shocks = list(matched_shocks)
-        # Category specific evaluation if named shocks
-        shock_text = " ".join(matched_shocks)
-        has_war = any(k in shock_text for k in ["전쟁", "지정학", "중동", "우크라", "이란", "대만", "WAR", "CONFLICT"])
-        has_trade = any(k in shock_text for k in ["관세", "무역", "트럼프", "보복", "TARIFF", "TRADE"])
-        has_rate = any(k in shock_text for k in ["금리", "연준", "FOMC", "파월", "국채", "INTEREST", "FED", "RATE", "인플레이션"])
-        
-        if has_war or has_trade or has_rate:
-            if has_war:
-                m_shock += 6.0
-            if has_trade:
-                m_shock += 4.0
-            if has_rate:
-                m_shock += 5.0
-        else:
-            m_shock = len(matched_shocks) * 5.0
-    elif combined_text:
-        if any(k in combined_text for k in ["전쟁", "지정학", "중동", "우크라", "이란", "대만", "WAR", "CONFLICT"]):
-            external_shocks.append("지정학적 분쟁 및 전쟁 리스크")
-            m_shock += 6.0
-        if any(k in combined_text for k in ["관세", "무역", "트럼프", "보복", "TARIFF", "TRADE"]):
-            external_shocks.append("무역 분쟁 및 관세 불확실성")
-            m_shock += 4.0
-        if any(k in combined_text for k in ["금리", "연준", "FOMC", "파월", "국채", "INTEREST", "FED", "RATE"]):
-            external_shocks.append("금리 경로 및 통화정책 영향권")
-            m_shock += 5.0
-
-    m_shock = min(15.0, round(m_shock, 1))
+    m_shock, external_shocks = _score_shocks(matched_shocks, combined_text)
 
     # Total MSI Calculation (0.0 ~ 100.0 pt) — RISK index, high = danger
     total_msi = round(min(100.0, max(0.0, m_hard + m_nlp + m_shock)), 1)
     macro_stance = classify_msi_stance(total_msi)
-
-    if macro_stance == "CASH_EXIT":
-        stance_kr = "현금화 / 숏 헤지 주간 (Red 75~100점)"
-        headline = f"[거시 게이트 0단계: 위험 경보 (MSI {total_msi}점) / 신규 매수 전면 중단 및 현금 확보]"
-        directive = f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, 유가 ${wti_val})가 한계치를 초과했습니다. 신규 매수를 전면 금지하고 비중 축소 및 현금 확보에 집중하십시오."
-    elif macro_stance == "DEFENSE_HOLD":
-        stance_kr = "신규 매수 보류 / 관망·현금 유지 주간 (Orange 50~74점)"
-        headline = f"[거시 게이트 0단계: 거시 위험 지수 {total_msi}점 / 신규 매수 보류 및 관망 권고]"
-        directive = f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, 유가 ${wti_val}) 및 방송 지침상, 현재 장세는 신규 매수를 쉬어가고 관망해야 하는 장세입니다. 다만 거시 리스크 진정 시 즉시 공략할 최우선 1순위 후보 종목을 사전 선별합니다."
-    elif macro_stance == "SELECTIVE_BUY":
-        stance_kr = "선별적 눌림목 분할 매수 주간 (Yellow 30~49점)"
-        headline = f"[거시 게이트 0단계: 거시 중립 (MSI {total_msi}점) / 선별적 눌림목 매수 유효]"
-        directive = f"거시 위험 지수(MSI {total_msi}점: 10년물 금리 {us10y_val}%, VIX {vix_val})가 중립 범위에 위치합니다. 26일 기준선 지지가 확인된 주도 종목에 한하여 소액 분할 매수가 유효합니다."
-    else:
-        stance_kr = "최적 매수 기후 / 적극 분할 매수 주간 (Green 0~29점)"
-        headline = f"[거시 게이트 0단계: 최적 매수 기후 (MSI {total_msi}점) / 적극 분할 매수 가능]"
-        directive = f"거시 지표가 매우 우호적입니다. 17년 퀀트 합격 종목을 적극적으로 포트폴리오에 편입하십시오."
+    stance_kr, headline, directive = _stance_narrative(macro_stance, total_msi, us10y_val, vix_val, wti_val)
 
     return {
         "msi_score": total_msi,
@@ -376,7 +396,7 @@ def evaluate_macro_stance(
         "macro_stance_kr": stance_kr,
         "macro_headline": headline,
         "macro_action_directive": directive,
-        "external_shocks": external_shocks if external_shocks else ["금리 경로 및 통화정책 영향권", "지정학적 리스크"],
+        "external_shocks": external_shocks if external_shocks else list(_DEFAULT_SHOCK_LABELS),
         "defense_keyword_count": defense_count
     }
 

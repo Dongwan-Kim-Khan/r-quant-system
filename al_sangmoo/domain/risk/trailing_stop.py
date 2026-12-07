@@ -18,12 +18,10 @@ from al_sangmoo.core.constants import (
     ATR_MULTIPLIER,
     EOD_HARD_STOP_PCT,
     EMERGENCY_STOP_PCT,
-    HARD_STOP_PCT,
     STANDALONE_KIJUN_EXIT_ENABLED,
     TRAILING_ACTIVATE_PCT,
     derive_eod_stop_price,
     derive_emergency_stop_price,
-    derive_stop_price,
 )
 
 ATR_TRAIL_MULT = ATR_MULTIPLIER  # C-2 SSOT: 3.0
@@ -259,14 +257,13 @@ def fetch_trailing_snapshot(ticker: str, buy_date: Optional[str] = None) -> Dict
 
     try:
         import yfinance as yf
+        from al_sangmoo.core.frames import flatten_price_columns
         from al_sangmoo.domain.quant.ichimoku import calculate_ichimoku_indicators
 
         raw = yf.download(str(ticker).upper(), period="6mo", interval="1d", progress=False, auto_adjust=False)
         if raw is None or raw.empty:
             return {}
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        ind = calculate_ichimoku_indicators(raw)
+        ind = calculate_ichimoku_indicators(flatten_price_columns(raw))
         data = snapshot_from_indicator_df(ind, buy_date=buy_date)
         _MARKET_CACHE[key] = {"ts": now, "data": data}
         return dict(data)

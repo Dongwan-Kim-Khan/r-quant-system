@@ -3,7 +3,7 @@ AL-SANGMOO QUANT TERMINAL: AUTOPILOT APIRouter
 REST endpoints for inspecting and controlling the 100% Full-Auto Pilot Quant Trader.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from al_sangmoo.core.auth import require_mutating_auth
 from al_sangmoo.domain.risk.autopilot_trader import default_autopilot

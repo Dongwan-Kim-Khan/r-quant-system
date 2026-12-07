@@ -2,7 +2,6 @@
 Atomic File I/O Engine with Cross-Platform Replace & Windows Sharing Retry.
 """
 import os
-import sys
 import time
 import json
 import tempfile

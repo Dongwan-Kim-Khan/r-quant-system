@@ -4,6 +4,7 @@ Multi-Timeframe Consensus Matrix & Pre-Trigger Scanner (Weekly + Daily + Hourly)
 import pandas as pd
 import yfinance as yf
 from typing import Dict, Any, Union
+from al_sangmoo.core.frames import flatten_price_columns
 from al_sangmoo.domain.quant.ichimoku import calculate_ichimoku_indicators
 
 def calculate_mtf_consensus(ticker_or_data: Union[str, Dict[str, pd.DataFrame]]) -> Dict[str, Any]:
@@ -20,8 +21,7 @@ def calculate_mtf_consensus(ticker_or_data: Union[str, Dict[str, pd.DataFrame]])
         df_hourly = yf.download(ticker, period="1mo", interval="1h", progress=False)
         
         for d in [df_daily, df_weekly, df_hourly]:
-            if isinstance(d.columns, pd.MultiIndex):
-                d.columns = d.columns.get_level_values(0)
+            flatten_price_columns(d)
     else:
         ticker = "CUSTOM"
         df_daily = ticker_or_data.get("daily", pd.DataFrame())

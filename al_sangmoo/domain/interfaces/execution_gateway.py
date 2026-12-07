@@ -1,4 +1,4 @@
-﻿"""
+"""
 Polymorphic Broker Adapter Gateway Interface for Automated Order Execution.
 """
 from abc import ABC, abstractmethod

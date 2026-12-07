@@ -7,11 +7,11 @@ import sqlite3
 import tempfile
 import threading
 
-import pandas as pd
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import yfinance as yf
 from al_sangmoo.core.config import DB_FILE, CHARTS_DIR, PRODUCTION_DB_FILE
+from al_sangmoo.core.frames import flatten_price_columns
 from al_sangmoo.core.constants import (
     HARD_STOP_PCT,
     TRAILING_ACTIVATE_PCT,
@@ -1056,7 +1056,7 @@ def sync_portfolio_prices() -> dict:
                 live_p = default_kis_broker.get_live_price(tk)
                 if live_p is not None and live_p > 0:
                     prices_map[tk] = live_p
-    except Exception as e:
+    except Exception:
         pass
 
     # 2. Secondary Fallback: Local chart cache
@@ -1084,8 +1084,7 @@ def sync_portfolio_prices() -> dict:
             try:
                 cur_data = yf.download(tk, period="5d", interval="1d", progress=False)
                 if not cur_data.empty:
-                    if isinstance(cur_data.columns, pd.MultiIndex):
-                        cur_data.columns = cur_data.columns.get_level_values(0)
+                    flatten_price_columns(cur_data)
                     return tk, float(cur_data.iloc[-1]['Close'])
             except Exception:
                 pass

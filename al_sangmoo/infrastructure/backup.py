@@ -1,11 +1,8 @@
-﻿"""
+"""
 Automated Online SQLite Snapshot Backup & Disaster Recovery Engine.
 """
-import os
 import sqlite3
-import shutil
 from datetime import datetime
-from pathlib import Path
 from typing import Dict, Any, List
 
 from al_sangmoo.core.config import DB_FILE, BASE_DIR

@@ -17,7 +17,6 @@ _is_scanning: bool = False
 _scan_lock = asyncio.Lock()
 
 def get_is_scanning() -> bool:
-    global _is_scanning
     if "server" in sys.modules:
         s = sys.modules["server"]
         if hasattr(s, "_is_scanning"):

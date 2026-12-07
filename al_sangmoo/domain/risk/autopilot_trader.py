@@ -15,8 +15,6 @@ import time
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Set, Tuple
 
-logger = logging.getLogger(__name__)
-
 from al_sangmoo.infrastructure.persistence import (
     add_portfolio_buy,
     claim_autopilot_entry_session,
@@ -68,7 +66,6 @@ from al_sangmoo.domain.risk.cash_proxy import (
     default_cash_proxy_sleeve,
     is_proxy_ticker,
     is_satellite_entry_in_progress,
-    proxy_holdings,
     raise_cash_from_proxy,
     satellite_holdings,
     serialized_proxy_orders,
