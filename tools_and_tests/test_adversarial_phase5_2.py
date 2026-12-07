@@ -667,12 +667,19 @@ def challenge_4b_cqrs_race_condition_under_heavy_sync():
             except Exception as e:
                 read_errors.append(str(e))
                 
+    # One patch around all threads (patch() entered concurrently leaves the mock installed);
+    # each syncer still sees its own price through its thread id.
+    price_by_thread = {}
+
+    def fake_download(*args, **kwargs):
+        return pd.DataFrame({"Close": [price_by_thread.get(threading.get_ident(), 125.0)]})
+
     def syncer_loop(price_val: float):
+        price_by_thread[threading.get_ident()] = price_val
         while not stop_signal.is_set():
             try:
-                with patch("yfinance.download", return_value=pd.DataFrame({"Close": [price_val]})):
-                    p = sync_portfolio_prices()
-                    assert len(p["holdings"]) == 3
+                p = sync_portfolio_prices()
+                assert len(p["holdings"]) == 3
                 time.sleep(0.005)
             except Exception as e:
                 sync_errors.append(str(e))
@@ -681,14 +688,15 @@ def challenge_4b_cqrs_race_condition_under_heavy_sync():
     syncers = [threading.Thread(target=syncer_loop, args=(125.0 + i,)) for i in range(2)]
     
     t0 = time.time()
-    for t in readers + syncers:
-        t.start()
-        
-    time.sleep(1.5)
-    stop_signal.set()
-    
-    for t in readers + syncers:
-        t.join()
+    with patch("yfinance.download", side_effect=fake_download):
+        for t in readers + syncers:
+            t.start()
+
+        time.sleep(1.5)
+        stop_signal.set()
+
+        for t in readers + syncers:
+            t.join()
         
     elapsed = time.time() - t0
     assert len(read_errors) == 0, f"Read errors during sync race: {read_errors}"

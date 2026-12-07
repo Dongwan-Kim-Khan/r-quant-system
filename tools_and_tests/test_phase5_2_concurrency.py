@@ -570,25 +570,26 @@ def test_tier3_r4_concurrent_read_vs_price_sync_race():
         nonlocal sync_counts
         while not stop_event.is_set():
             try:
-                with patch("yfinance.download", return_value=pd.DataFrame({"Close": [115.0]})):
-                    p = sync_portfolio_prices()
-                    assert len(p["holdings"]) >= 2
-                    sync_counts += 1
+                p = sync_portfolio_prices()
+                assert len(p["holdings"]) >= 2
+                sync_counts += 1
                 time.sleep(0.005)
             except Exception as e:
                 errors.append(("sync", str(e)))
 
     readers = [threading.Thread(target=reader_worker) for _ in range(5)]
     syncers = [threading.Thread(target=sync_worker) for _ in range(2)]
-    
-    for t in readers + syncers:
-        t.start()
-        
-    time.sleep(1.0)
-    stop_event.set()
-    
-    for t in readers + syncers:
-        t.join()
+
+    # One patch around the threads: patch() entered concurrently leaves the mock installed.
+    with patch("yfinance.download", return_value=pd.DataFrame({"Close": [115.0]})):
+        for t in readers + syncers:
+            t.start()
+
+        time.sleep(1.0)
+        stop_event.set()
+
+        for t in readers + syncers:
+            t.join()
         
     assert len(errors) == 0, f"Encountered race errors: {errors}"
     print(f"  --> Completed {read_counts} pure reads concurrently with {sync_counts} price sync updates with 0 anomalies.")
