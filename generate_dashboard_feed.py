@@ -553,23 +553,20 @@ def _save_chart_files(chart_data, charts_dir):
     return chart_intelligence
 
 
-def _resolve_vix(macro_info):
-    """VIX for the leverage overlay: the feed's own gauge when present, else Yahoo."""
-    vix_val = None
+def _fetch_vix_close():
+    """Latest VIX close straight from Yahoo, for the C-2 leverage overlay (VIX < 20 allows 1.5x).
+
+    Deliberately not read from macro_gauges. Those are display values: when the gauge fetch
+    fails they are placeholders (VIX 15.8) or the last good snapshot of unknown age, and either
+    would switch leverage on with a number that is not the market's. None keeps leverage off.
+    """
     try:
-        vix_raw = (macro_info.get("gauges") or {}).get("vix", {})
-        if isinstance(vix_raw, dict):
-            vix_val = float(vix_raw.get("val") or 0) or None
+        hist = yf.Ticker("^VIX").history(period="5d")
+        if hist is not None and not hist.empty:
+            return float(hist["Close"].iloc[-1])
     except Exception:
-        vix_val = None
-    if vix_val is None:
-        try:
-            hist = yf.Ticker("^VIX").history(period="5d")
-            if hist is not None and not hist.empty:
-                vix_val = float(hist["Close"].iloc[-1])
-        except Exception:
-            vix_val = None
-    return vix_val
+        pass
+    return None
 
 
 def _qqq_benchmark():
@@ -674,7 +671,7 @@ def build_dashboard_data(output_file=None, charts_dir=None):
     leverage = evaluate_dynamic_leverage(
         spy_close=spy_snap.get("spy_close") or capital.get("spy_close"),
         spy_sma200=spy_snap.get("spy_sma200") or capital.get("spy_sma200"),
-        vix=_resolve_vix(macro_info),
+        vix=_fetch_vix_close(),
     )
     macro_info["leverage"] = leverage
     # Real SPY vs SMA200 series for the terminal's regime chart (it draws nothing without it).

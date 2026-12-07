@@ -18,7 +18,11 @@ import generate_dashboard_feed
 from al_sangmoo.core.console import ensure_utf8_stdout
 from al_sangmoo.core.constants import (
     DEFAULT_BASE_ACCOUNT_USD,
+    EMERGENCY_STOP_PCT,
+    EOD_HARD_STOP_PCT,
     HARD_STOP_PCT,
+    SLOT_WEIGHTS_BEAR,
+    SLOT_WEIGHTS_BULL,
     TRAILING_ACTIVATE_PCT,
     derive_partial_tp_price,
     derive_stop_price,
@@ -544,6 +548,28 @@ def _pick_from_tier1(candidate, card: PickCard, portfolio, is_bull: bool):
     }
 
 
+def _conviction_picks(feed_data):
+    """(top pick, runner-up, ranked list) as generate_dashboard_feed publishes them.
+
+    The feed's keys are top_conviction_pick / top_conviction_runner_up / ranked_conviction_list.
+    A nested "conviction" block, which this bot used to look for, is still read when present.
+    """
+    nested = feed_data.get("conviction") or {}
+    top_pick = feed_data.get("top_conviction_pick") or nested.get("top_pick")
+    runner_up = feed_data.get("top_conviction_runner_up") or nested.get("runner_up")
+    ranked = feed_data.get("ranked_conviction_list") or nested.get("ranked_candidates") or []
+    return top_pick, runner_up, ranked
+
+
+def _slot_weight_pct(sizing, card: PickCard, is_bull: bool) -> float:
+    """Account share the slot targets, in percent: the pick's own sizing, else the C-2 slot table."""
+    weight = sizing.get("slot_weight")
+    if weight is None:
+        weights = SLOT_WEIGHTS_BULL if is_bull else SLOT_WEIGHTS_BEAR
+        weight = weights[card.slot_rank - 1] if card.slot_rank <= len(weights) else 0.0
+    return float(weight) * 100.0
+
+
 # --------------------------------------------------------------------- HTML briefing parts
 
 REGIME_COLOR_TOKEN = "__REGIME_COLOR__"
@@ -788,6 +814,7 @@ def _render_pick_card(pick, card: PickCard, portfolio, is_bull: bool) -> str:
         equity = float(portfolio.get("total_equity_usd") or DEFAULT_BASE_ACCOUNT_USD)
         shares = calculate_target_shares(equity, max(1.0, price), slot_rank=card.slot_rank, is_bull=is_bull).get("shares", 1)
     allocated_usd = sizing.get("allocated_usd", round(price * shares, 2))
+    slot_weight_pct = _slot_weight_pct(sizing, card, is_bull)
     rationale = pick.get("rationale", card.default_rationale)
 
     return f"""
@@ -804,8 +831,8 @@ def _render_pick_card(pick, card: PickCard, portfolio, is_bull: bool) -> str:
                     </div>
                 </div>
                 <div class="pick-body">
-                    • <strong>진입 권장가:</strong> <span style="font-family:monospace; font-weight:700; color:#ffffff;">${price:,.2f}</span> &nbsp;|&nbsp; <strong>목표가(+15%):</strong> <span style="font-family:monospace; font-weight:700; color:#10b981;">${target:,.2f}</span> &nbsp;|&nbsp; <strong>손절선(-5%):</strong> <span style="font-family:monospace; font-weight:700; color:#ef4444;">${stop:,.2f}</span><br>
-                    • <strong>1,000만원 기준 권장 수량:</strong> <span style="font-family:monospace; font-weight:700; color:#38bdf8;">{shares}주 (${allocated_usd:,.2f} / 포트폴리오 약 33%)</span><br>
+                    • <strong>진입 권장가:</strong> <span style="font-family:monospace; font-weight:700; color:#ffffff;">${price:,.2f}</span> &nbsp;|&nbsp; <strong>목표가(+{TRAILING_ACTIVATE_PCT:.0f}%):</strong> <span style="font-family:monospace; font-weight:700; color:#10b981;">${target:,.2f}</span> &nbsp;|&nbsp; <strong>손절선(-{HARD_STOP_PCT:.0f}%):</strong> <span style="font-family:monospace; font-weight:700; color:#ef4444;">${stop:,.2f}</span><br>
+                    • <strong>계좌 평가액 기준 권장 수량:</strong> <span style="font-family:monospace; font-weight:700; color:#38bdf8;">{shares}주 (${allocated_usd:,.2f} / 슬롯 목표 비중 {slot_weight_pct:.0f}%)</span><br>
                     • <strong>퀀트 분석 사유:</strong> {rationale}
                 </div>
             </div>
@@ -897,7 +924,7 @@ def _render_governance_section(health_status) -> str:
             </div>
             <div style="font-size:12px; color:#94a3b8; line-height:1.6;">
                 • <strong>포워드 트래킹 상태:</strong> {health_status}<br>
-                • <strong>포트폴리오 가디언:</strong> 10초 주기 실시간 칼손절(-5%) 및 무제한 트레일링 익절(+15%) 무인 감시 가동 중<br>
+                • <strong>포트폴리오 가디언:</strong> 10초 주기 무인 감시: 종가 손절(-{EOD_HARD_STOP_PCT:.0f}%) · 장중 비상 손절(-{EMERGENCY_STOP_PCT:.0f}%) · +{TRAILING_ACTIVATE_PCT:.0f}% 이후 무제한 트레일링 익절<br>
                 • <strong>오토파일럿 트레이더:</strong> 미국장 개장 시(22:30 KST) 슬롯 여유 확인 후 자동 매수 대기 중<br>
                 • <strong>실시간 터미널 대시보드:</strong> <a href="http://localhost:8000" target="_blank" style="color:#38bdf8; font-weight:700; text-decoration:underline;">http://localhost:8000 (알상무 퀀트 통합 터미널)</a>
             </div>
@@ -925,7 +952,6 @@ def render_briefing_html(today_str, dual_consensus, strat1_exclusive, strat2_exc
         feed_data = {}
 
     portfolio = feed_data.get("portfolio", {})
-    conviction = feed_data.get("conviction", {})
     macro_info = feed_data.get("macro", {})
     macro_climate = macro_info.get("macro_climate", stream_info.get("macro_climate", {}))
     macro_gauges = macro_info.get("macro_gauges", stream_info.get("macro_gauges", {}))
@@ -942,9 +968,7 @@ def render_briefing_html(today_str, dual_consensus, strat1_exclusive, strat2_exc
     tailwind_sectors = ", ".join(macro_info.get("tailwind_sectors", ["에너지", "반도체"]))
 
     # Conviction picks; Tier-1 candidates stand in when the feed carries none.
-    top_pick = conviction.get("top_pick")
-    runner_up = conviction.get("runner_up")
-    ranked_candidates = conviction.get("ranked_candidates", [])
+    top_pick, runner_up, ranked_candidates = _conviction_picks(feed_data)
     if not top_pick and dual_consensus:
         top_pick = _pick_from_tier1(dual_consensus[0], TOP_PICK_CARD, portfolio, is_bull)
     if not runner_up and len(dual_consensus) > 1:
@@ -972,17 +996,15 @@ def print_markdown_briefing(today_str, dual_consensus, strat1_exclusive, strat2_
         feed_data = {}
 
     portfolio = feed_data.get("portfolio", {})
-    conviction = feed_data.get("conviction", {})
     macro_info = feed_data.get("macro", {})
     macro_gauges = macro_info.get("macro_gauges", stream_info.get("macro_gauges", {}))
 
     tot_equity_usd = float(portfolio.get("total_equity_usd", DEFAULT_BASE_ACCOUNT_USD))
     overall_pnl_pct = _overall_pnl_pct(portfolio)
     msi_score = extract_msi_score(macro_info)
-    is_bull = _resolve_is_bull(feed_data, macro_info, msi_score)
+    regime = _regime_view(_resolve_is_bull(feed_data, macro_info, msi_score))
 
-    top_pick = conviction.get("top_pick", {})
-    runner_up = conviction.get("runner_up", {})
+    top_pick, runner_up, _ = _conviction_picks(feed_data)
 
     vix = _briefing_gauge(macro_gauges, "vix")
     us10y = _briefing_gauge(macro_gauges, "us10y")
@@ -992,7 +1014,7 @@ def print_markdown_briefing(today_str, dual_consensus, strat1_exclusive, strat2_
 
 * **발행일시**: {today_str} 12:30 KST
 * **계좌 총 평가액**: ${tot_equity_usd:,.2f} | **계좌 수익률**: {overall_pnl_pct:+.2f}%
-* **시장 국면**: {'[BULL REGIME 강세장 (3-Slot 100%)]' if is_bull else '[BEAR REGIME 약세장 (2-Slot 50% 현금)]'} (MSI: {msi_score:.1f}pt)
+* **시장 국면**: [{regime.title} · {regime.desc}] (MSI: {msi_score:.1f}pt)
 * **거시 4대 지표**: 10Y `{us10y.get('val', 4.42)}%` | VIX `{vix.get('val', 15.8)}` | WTI `${wti.get('val', 78.5)}`
 
 ---

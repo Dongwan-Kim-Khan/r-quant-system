@@ -241,8 +241,8 @@ def _analyze_ticker_mentions(ticker: str, aliases: List[str], full_transcript: s
         "net_sentiment": pos_score - neg_score,
         "host_intent": host_intent,
         "intent_desc": intent_desc,
-        "positive_reasons": list(matched_pos_words)[:4],
-        "caution_reasons": list(matched_neg_words)[:4],
+        "positive_reasons": [w for w in POS_KEYWORDS if w in matched_pos_words][:4],
+        "caution_reasons": [w for w in NEG_KEYWORDS if w in matched_neg_words][:4],
         "sample_context": sample_snippets[0] if sample_snippets else ""
     }
 

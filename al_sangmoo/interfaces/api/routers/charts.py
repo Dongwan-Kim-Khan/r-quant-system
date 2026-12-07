@@ -337,8 +337,8 @@ def _misses_completed_session(candles: list, ticker_clean: str) -> bool:
         return False
 
 
-def _load_cached_chart(chart_file: str, ticker_clean: str):
-    """The per-ticker JSON file, or None when it is absent, another ticker's, behind by a session or too short."""
+def _read_chart_file(chart_file: str, ticker_clean: str):
+    """The per-ticker JSON file, or None when it is absent, unreadable, another ticker's or too short."""
     if not os.path.exists(chart_file):
         return None
     try:
@@ -346,14 +346,25 @@ def _load_cached_chart(chart_file: str, ticker_clean: str):
             cached_data = json.load(f)
         if not (cached_data and cached_data.get("ticker", "").upper() == ticker_clean):
             return None
-        candles = cached_data.get("candles", [])
-        if candles and _misses_completed_session(candles, ticker_clean):
-            return None
         if _daily_bar_count(cached_data) < MIN_DAILY_BARS:
             return None
         return cached_data
     except Exception:
         return None
+
+
+def _load_cached_chart(chart_file: str, ticker_clean: str):
+    """The per-ticker file when it is also current: None once it is behind by a completed session."""
+    cached_data = _read_chart_file(chart_file, ticker_clean)
+    if cached_data is None:
+        return None
+    try:
+        candles = cached_data.get("candles", [])
+        if candles and _misses_completed_session(candles, ticker_clean):
+            return None
+    except Exception:
+        return None
+    return cached_data
 
 
 def _load_alias_chart(ticker_resolved: str, ticker_clean: str):
@@ -466,6 +477,12 @@ async def get_chart_data(ticker: str):
         data = await _compute_chart(ticker_clean, ticker_resolved)
         if data:
             data = _save_or_keep_previous(chart_file, data, ticker_clean)
+        else:
+            # Both data sources failed. A stored chart that is a session behind is still better
+            # than an error page; it stays stale on disk, so the next request recomputes again.
+            data = _read_chart_file(chart_file, ticker_clean)
+            if data:
+                logger.warning("Chart recompute returned no data for %s; serving the stored file", ticker_clean)
 
     if not data:
         raise HTTPException(status_code=404, detail=f"'{ticker}' ({ticker_resolved}) 종목의 시세 데이터를 불러올 수 없습니다.")
