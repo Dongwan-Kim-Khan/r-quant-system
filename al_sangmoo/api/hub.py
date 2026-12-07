@@ -6,7 +6,7 @@ import time
 import logging
 from enum import Enum
 from typing import List, Dict, Any, Union
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
 

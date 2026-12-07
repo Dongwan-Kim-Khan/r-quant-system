@@ -301,10 +301,9 @@ def test_extreme_sqlite_concurrency_contention():
                         []
                     )
                 elif w_type == 3:
-                    # Writer syncs prices (mocking yfinance and broker)
-                    with patch("yfinance.download", return_value=pd.DataFrame({"Close": [125.0]})), \
-                         patch("al_sangmoo.infrastructure.brokers.kis_broker.default_kis_broker.is_configured", return_value=False):
-                        sync_portfolio_prices()
+                    # Writer syncs prices (yfinance and the broker are mocked once, around all threads:
+                    # patch() entered from several threads at once leaves the mock installed)
+                    sync_portfolio_prices()
                 local_count += 1
             except Exception as e:
                 with lock:
@@ -318,7 +317,8 @@ def test_extreme_sqlite_concurrency_contention():
     writers = [threading.Thread(target=writer_task, args=(i,)) for i in range(10)]
     
     t_start = time.time()
-    with patch("yfinance.download", return_value=pd.DataFrame({"Close": [125.0]})):
+    with patch("yfinance.download", return_value=pd.DataFrame({"Close": [125.0]})), \
+         patch("al_sangmoo.infrastructure.brokers.kis_broker.default_kis_broker.is_configured", return_value=False):
         for t in readers + writers:
             t.start()
             

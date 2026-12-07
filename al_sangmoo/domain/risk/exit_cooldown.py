@@ -37,15 +37,6 @@ def serialized_satellite_transition(func):
     return wrapper
 
 
-def serialized_async_satellite_transition(func):
-    """Async counterpart used by the Autopilot entry command."""
-    @wraps(func)
-    async def wrapper(*args, **kwargs):
-        with SATELLITE_TRANSITION_MUTEX:
-            return await func(*args, **kwargs)
-    return wrapper
-
-
 def record_exit(
     ticker: str,
     reason: str = "",

@@ -177,7 +177,7 @@ def run_2026_backtest():
     print(summary_df.to_string(index=False))
     
     # Save Report MD
-    out_md = os.path.join(r"D:\코딩\Playground\al_sangmoo_project", "nasdaq_al_sangmoo_2026_ytd_report.md")
+    out_md = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nasdaq_al_sangmoo_2026_ytd_report.md")
     
     md_text = f"""# 🏛️ 2026년 올해(YTD) 알상무 퀀트 나스닥/코스피 백테스트 성적표
 

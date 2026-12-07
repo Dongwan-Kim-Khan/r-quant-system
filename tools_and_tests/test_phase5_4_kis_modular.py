@@ -24,10 +24,9 @@ def tearDownModule():
         shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
     except Exception:
         pass
-    if _PREV_DB_PATH is None:
-        os.environ.pop("AL_SANGMOO_DB_PATH", None)
-    else:
+    if _PREV_DB_PATH is not None and os.path.exists(_PREV_DB_PATH):
         os.environ["AL_SANGMOO_DB_PATH"] = _PREV_DB_PATH
+
 
 
 import db_manager
@@ -41,8 +40,10 @@ class TestPhase54FrontendModularity(unittest.TestCase):
     """Verifies that the frontend has been decomposed into clean, token-efficient ES modules."""
 
     def setUp(self):
+        os.environ["AL_SANGMOO_DB_PATH"] = TEST_DB
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.frontend_dir = os.path.join(self.base_dir, "frontend")
+
 
     def test_frontend_files_exist_and_bounded_size(self):
         """All modular files must exist and be compact (< 350 lines) for AI agent token efficiency."""
@@ -81,6 +82,11 @@ class TestPhase54BackendRouters(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        os.environ["AL_SANGMOO_DB_PATH"] = TEST_DB
+        db_manager.init_database()
+
+    def setUp(self):
+        os.environ["AL_SANGMOO_DB_PATH"] = TEST_DB
         db_manager.init_database()
 
     def test_serve_frontend_root(self):
@@ -118,10 +124,13 @@ class TestPhase54BackendRouters(unittest.TestCase):
 
     def test_portfolio_endpoints(self):
         """POST /api/portfolio/buy and GET /api/portfolio."""
+        os.environ["AL_SANGMOO_DB_PATH"] = TEST_DB
+        db_manager.init_database()
         from unittest.mock import patch
         async def run():
             # Reset first
             await asgi_request(app, "POST", "/api/portfolio/reset")
+
             
             # Buy order with application/json header (Mock broker and pre-trade macro to isolate unit test)
             with patch("al_sangmoo.interfaces.api.routers.portfolio.default_kis_broker.is_configured", return_value=False), \
@@ -155,7 +164,11 @@ class TestPhase54BackendRouters(unittest.TestCase):
 class TestPhase54KISBrokerGateway(unittest.TestCase):
     """Verifies the KIS (한국투자증권) broker adapter and execution guardrails."""
 
+    def setUp(self):
+        os.environ["AL_SANGMOO_DB_PATH"] = TEST_DB
+
     def test_kis_broker_status_and_balance_simulation(self):
+
         """Unconfigured broker runs safely in mock/simulation mode."""
         adapter = KISBrokerAdapter(app_key="", app_secret="", account_no="")
         status = adapter.get_status()

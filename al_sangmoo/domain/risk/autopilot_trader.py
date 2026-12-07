@@ -10,11 +10,10 @@ import os
 import json
 import re
 import hashlib
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Set, Tuple
-
-logger = logging.getLogger(__name__)
 
 from al_sangmoo.infrastructure.persistence import (
     add_portfolio_buy,
@@ -24,20 +23,29 @@ from al_sangmoo.infrastructure.persistence import (
     clear_proxy_order_intent,
     clear_satellite_order_intent,
     get_live_portfolio,
+    get_proxy_order_intents,
+    get_satellite_order_intents,
     has_autopilot_entry_session,
+    load_autopilot_setting,
     mark_proxy_order_submitted,
     mark_satellite_order_submitted,
     record_execution_log,
     record_portfolio_ticker_sell_quantity,
+    save_autopilot_setting,
     sync_portfolio_prices,
 )
-from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail
+from al_sangmoo.domain.risk.order_guardrail import ORDER_MUTEX, validate_pre_trade_guardrail
 from al_sangmoo.infrastructure.brokers.kis_broker import default_kis_broker
 from al_sangmoo.infrastructure.idempotent_order import (
     is_broker_order_ack,
     make_client_order_id,
 )
-from al_sangmoo.core.market_time import is_us_regular_hours, now_us_eastern
+from al_sangmoo.core.market_time import (
+    is_us_regular_hours,
+    is_us_trading_day,
+    now_us_eastern,
+    previous_us_trading_day,
+)
 from al_sangmoo.core.constants import (
     CASH_PROXY_TICKER,
     HARD_STOP_PCT,
@@ -52,13 +60,17 @@ from al_sangmoo.core.constants import (
 from al_sangmoo.domain.risk import exit_cooldown
 from al_sangmoo.api.hub import hub, EventType
 from al_sangmoo.domain.risk.cash_proxy import (
+    _holding_qty,
     build_cash_proxy_plan,
+    current_leverage_mode,
+    default_cash_proxy_sleeve,
     is_proxy_ticker,
+    is_satellite_entry_in_progress,
     raise_cash_from_proxy,
     satellite_holdings,
     serialized_proxy_orders,
+    session_sizing_equity,
 )
-from al_sangmoo.domain.risk.macro_guardrail import evaluate_dynamic_leverage
 from al_sangmoo.domain.quant.macro import fetch_spy_trend_regime
 from al_sangmoo.domain.risk.position_sizer import calculate_target_shares
 from al_sangmoo.domain.risk.exchange_router import resolve_order_exchange
@@ -74,7 +86,6 @@ ENTRY_GATE_MIN_CONVICTION = 60.0
 # Previous-session EOD signals may open new satellites once, near the next open.
 ENTRY_WINDOW_START_MINUTE_ET = 9 * 60 + 30
 ENTRY_WINDOW_END_MINUTE_ET = 10 * 60
-MAX_EOD_SIGNAL_AGE_DAYS = 4
 
 
 def evaluate_daily_entry_schedule(now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -94,7 +105,7 @@ def evaluate_daily_entry_schedule(now: Optional[datetime] = None) -> Dict[str, A
         "now_et": now_et.isoformat(),
         "window_et": "09:30-10:00",
     }
-    if now_et.weekday() >= 5:
+    if not is_us_trading_day(now_et.date()):
         result["reason"] = "NON_TRADING_DAY"
         return result
     minute = now_et.hour * 60 + now_et.minute
@@ -168,12 +179,27 @@ def validate_confirmed_eod_feed(
     if age_days <= 0:
         result["reason"] = "INTRADAY_DAILY_BAR_NOT_CONFIRMED"
         return result
-    if age_days > MAX_EOD_SIGNAL_AGE_DAYS:
+    # The backtest enters at the open after the signal close, so the signal must come
+    # from the immediately previous NYSE session; an older one means a missed session.
+    expected_signal_dt = previous_us_trading_day(entry_dt)
+    result["expected_signal_session_date"] = expected_signal_dt.isoformat()
+    if signal_dt != expected_signal_dt:
         result["reason"] = "STALE_EOD_FEED"
         return result
     result["eligible"] = True
     result["reason"] = "PASS"
     return result
+
+
+def _eod_feed_refresh_in_progress() -> bool:
+    """True while the dashboard scan (which writes the confirmed EOD feed) is running."""
+    scanner = sys.modules.get("al_sangmoo.interfaces.api.routers.scanner")
+    if scanner is None:
+        return False
+    try:
+        return bool(scanner.get_is_scanning())
+    except Exception:
+        return False
 
 
 def evaluate_entry_gate(
@@ -290,12 +316,27 @@ class AutoPilotTrader:
         self.max_snapshot_retries: int = 3
         self.snapshot_retry_cooldown_sec: float = 60.0
         self._snapshot_retry_state: Dict[str, Dict[str, Any]] = {}
+        self._pending_entry_sessions: Set[str] = set()
         self._cycle_lock: Optional[asyncio.Lock] = None
 
     def _get_cycle_lock(self) -> asyncio.Lock:
         if self._cycle_lock is None:
             self._cycle_lock = asyncio.Lock()
         return self._cycle_lock
+
+    def _prune_reconciled_pending_orders(self) -> None:
+        if not self._pending_proxy_orders:
+            return
+        try:
+            active_keys = {
+                f"{str(row.get('side') or '').upper()}:{str(row.get('ticker') or '').upper()}"
+                for row in (get_proxy_order_intents() + get_satellite_order_intents())
+            }
+            for k in list(self._pending_proxy_orders.keys()):
+                if k not in active_keys:
+                    self._pending_proxy_orders.pop(k, None)
+        except Exception:
+            pass
 
     def _record_snapshot_unverified_attempt(
         self, session_date: str, now_ts: Optional[float] = None
@@ -342,6 +383,9 @@ class AutoPilotTrader:
         attempts = int(state.get("attempts", 0))
         return 0 < attempts < self.max_snapshot_retries
 
+    def _has_pending_entry_session(self, session_date: str) -> bool:
+        return bool(session_date and session_date in self._pending_entry_sessions)
+
     def _claim_session_for_day(
         self,
         session_date: str,
@@ -349,6 +393,8 @@ class AutoPilotTrader:
         claimed_at: Optional[str] = None,
     ) -> bool:
         self._snapshot_retry_state.pop(session_date, None)
+        self._pending_entry_sessions.discard(session_date)
+        default_cash_proxy_sleeve.release_authority("AUTOPILOT_ENTRY")
         return claim_autopilot_entry_session(
             session_date,
             source=source,
@@ -373,6 +419,35 @@ class AutoPilotTrader:
         """Toggles automated broker buy execution."""
         self.is_enabled = enabled
         logger.info(f"[AutoPilot Trader] Auto-buy enabled set to {enabled}")
+
+    def set_enabled_by_operator(self, enabled: bool) -> None:
+        """Dashboard toggle: apply it and remember it for the next server start."""
+        self.set_enabled(bool(enabled))
+        save_autopilot_setting(bool(enabled), default_kis_broker.mode_str)
+
+    def restore_enabled_setting(self) -> Dict[str, Any]:
+        """
+        Re-apply the operator's last dashboard choice at server start, so a restart
+        does not silently drop AutoPilot to STANDBY. It is restored only for the
+        same broker mode it was saved in: switching paper <-> live starts in STANDBY.
+        """
+        mode = str(default_kis_broker.mode_str or "").strip().lower()
+        result: Dict[str, Any] = {"restored": False, "is_enabled": self.is_enabled, "broker_mode": mode}
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            result["reason"] = "TEST_RUN"
+            return result
+        saved = load_autopilot_setting()
+        if saved is None:
+            result["reason"] = "NO_SAVED_SETTING"
+            return result
+        result["saved"] = saved
+        if saved.get("broker_mode") != mode:
+            self.set_enabled(False)
+            result.update({"reason": "BROKER_MODE_CHANGED", "is_enabled": False})
+            return result
+        self.set_enabled(bool(saved.get("enabled")))
+        result.update({"restored": True, "reason": "RESTORED", "is_enabled": self.is_enabled})
+        return result
 
     def get_status(self) -> Dict[str, Any]:
         """Returns the autopilot operational status."""
@@ -434,7 +509,10 @@ class AutoPilotTrader:
                         session_date = str(schedule.get("session_date") or "").strip()
                         if (
                             session_date
-                            and self._has_pending_snapshot_retry(session_date)
+                            and (
+                                self._has_pending_snapshot_retry(session_date)
+                                or self._has_pending_entry_session(session_date)
+                            )
                             and schedule.get("reason") == "OUTSIDE_DAILY_ENTRY_WINDOW"
                         ):
                             self._claim_session_for_day(
@@ -442,7 +520,7 @@ class AutoPilotTrader:
                                 source="AUTOPILOT_WINDOW_EXPIRED",
                             )
                             logger.info(
-                                f"[AutoPilot] Entry window expired with pending retries. "
+                                f"[AutoPilot] Entry window expired with pending retries/settlement. "
                                 f"Daily session {session_date} permanently claimed (fail-closed)."
                             )
                         elif session_date and schedule.get("reason") == "SESSION_EXIT_LOCKOUT":
@@ -450,7 +528,10 @@ class AutoPilotTrader:
                                 session_date,
                                 source="AUTOPILOT_EXIT_LOCKOUT",
                             )
-                        await asyncio.to_thread(self._ensure_cash_proxy_parked)
+                        elif schedule.get("reason") == "OUTSIDE_DAILY_ENTRY_WINDOW":
+                            default_cash_proxy_sleeve.release_authority("AUTOPILOT_ENTRY")
+                        async with ORDER_MUTEX:
+                            await asyncio.to_thread(self._ensure_cash_proxy_parked)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -472,12 +553,25 @@ class AutoPilotTrader:
           3. Free QQQ/QLD proxy cash when entry cash is short
           4. Always park residual idle NAV into QQQ(+QLD) before return
         """
+        # ORDER_MUTEX serializes this cycle against the Guardian pass and the manual
+        # order/sync routes (pre-trade checks + broker placement + persistence).
         async with self._get_cycle_lock():
-            return await self._run_autopilot_cycle_locked(
-                force_scan=force_scan,
-                enforce_entry_schedule=enforce_entry_schedule,
-                now=now,
-            )
+            # A universe rescan can take minutes: run it before taking ORDER_MUTEX so the
+            # Guardian's stop-loss pass never waits behind it. Scheduled cycles enforce the
+            # entry schedule and forbid intraday rescans, so this only runs for manual cycles.
+            if not enforce_entry_schedule and (force_scan or not os.path.exists(DASHBOARD_JSON)):
+                try:
+                    from generate_dashboard_feed import build_dashboard_data
+                    await asyncio.to_thread(build_dashboard_data)
+                    logger.info("[AutoPilot Cycle] Fresh 60-ticker universe scan completed successfully")
+                except Exception as scan_err:
+                    logger.error(f"[AutoPilot Scan Error] {scan_err}")
+            async with ORDER_MUTEX:
+                return await self._run_autopilot_cycle_locked(
+                    force_scan=force_scan,
+                    enforce_entry_schedule=enforce_entry_schedule,
+                    now=now,
+                )
 
     async def _run_autopilot_cycle_locked(
         self,
@@ -521,7 +615,10 @@ class AutoPilotTrader:
             if not schedule.get("eligible"):
                 if (
                     session_date
-                    and self._has_pending_snapshot_retry(session_date)
+                    and (
+                        self._has_pending_snapshot_retry(session_date)
+                        or self._has_pending_entry_session(session_date)
+                    )
                     and schedule.get("reason") == "OUTSIDE_DAILY_ENTRY_WINDOW"
                 ):
                     self._claim_session_for_day(
@@ -530,7 +627,7 @@ class AutoPilotTrader:
                         claimed_at=now_str,
                     )
                     logger.info(
-                        f"[AutoPilot] Entry window expired with pending retries. "
+                        f"[AutoPilot] Entry window expired with pending retries/settlement. "
                         f"Daily session {session_date} permanently claimed (fail-closed)."
                     )
                 elif schedule.get("reason") == "SESSION_EXIT_LOCKOUT" and session_date:
@@ -539,6 +636,8 @@ class AutoPilotTrader:
                         source="AUTOPILOT_EXIT_LOCKOUT",
                         claimed_at=now_str,
                     )
+                elif schedule.get("reason") == "OUTSIDE_DAILY_ENTRY_WINDOW":
+                    default_cash_proxy_sleeve.release_authority("AUTOPILOT_ENTRY")
 
                 res = {
                     "status": "skipped",
@@ -620,14 +719,6 @@ class AutoPilotTrader:
             self.last_action = "CONFIRMED_EOD_FEED_MISSING"
             return res
 
-        if force_scan or (not os.path.exists(DASHBOARD_JSON) and not enforce_entry_schedule):
-            try:
-                from generate_dashboard_feed import build_dashboard_data
-                await asyncio.to_thread(build_dashboard_data)
-                logger.info("[AutoPilot Cycle] Fresh 60-ticker universe scan completed successfully")
-            except Exception as scan_err:
-                logger.error(f"[AutoPilot Scan Error] {scan_err}")
-
         if not os.path.exists(entry_feed_path):
             if enforce_entry_schedule and session_date:
                 self._claim_session_for_day(
@@ -659,6 +750,21 @@ class AutoPilotTrader:
                 str(schedule["session_date"]),
             )
             if not feed_gate.get("eligible"):
+                if _eod_feed_refresh_in_progress():
+                    # A dashboard rebuild started just before the open may be writing the
+                    # confirmed feed right now: re-check next tick instead of giving up the day.
+                    res = {
+                        "status": "skipped",
+                        "reason": "EOD_FEED_REFRESH_IN_PROGRESS",
+                        "message": "확정 EOD 피드를 갱신하는 중이라 다음 주기에 다시 확인합니다.",
+                        "entry_schedule": schedule,
+                        "feed_gate": feed_gate,
+                        "cash_proxy": {"executed": []},
+                        "timestamp": now_str,
+                    }
+                    self.last_run_result = res
+                    self.last_action = "EOD_FEED_REFRESH_IN_PROGRESS"
+                    return res
                 if session_date:
                     self._claim_session_for_day(
                         session_date,
@@ -698,7 +804,7 @@ class AutoPilotTrader:
         if (qqq_close is None or qqq_sma20 is None) and trend_pass is None and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 from al_sangmoo.domain.quant.macro import fetch_qqq_trend_regime
-                q_snap = fetch_qqq_trend_regime()
+                q_snap = await asyncio.to_thread(fetch_qqq_trend_regime)
                 qqq_close = qqq_close or q_snap.get("qqq_close")
                 qqq_sma20 = qqq_sma20 or q_snap.get("qqq_sma20")
                 if trend_pass is None and q_snap.get("qqq_trend_pass") is not None:
@@ -718,7 +824,7 @@ class AutoPilotTrader:
                     source="AUTOPILOT_QQQ_TREND_FAIL",
                     claimed_at=now_str,
                 )
-            proxy_note = self._ensure_cash_proxy_parked(feed)
+            proxy_note = await asyncio.to_thread(self._ensure_cash_proxy_parked, feed)
             res = {
                 "status": "skipped",
                 "reason": "QQQ_BELOW_20MA",
@@ -750,7 +856,7 @@ class AutoPilotTrader:
                     source="AUTOPILOT_NO_CANDIDATES",
                     claimed_at=now_str,
                 )
-            proxy_note = self._ensure_cash_proxy_parked(feed)
+            proxy_note = await asyncio.to_thread(self._ensure_cash_proxy_parked, feed)
             res = {
                 "status": "skipped",
                 "reason": "NO_QUALIFIED_TOP_PICK",
@@ -766,12 +872,35 @@ class AutoPilotTrader:
             self.last_action = "NO_TOP_PICK_QQQ_PARK"
             return res
 
+        self._prune_reconciled_pending_orders()
+        if self.is_enabled and default_kis_broker.is_configured():
+            try:
+                if (
+                    self._pending_proxy_orders
+                    or default_cash_proxy_sleeve.authority_owner() == "AUTOPILOT_ENTRY"
+                    or get_proxy_order_intents()
+                    or get_satellite_order_intents()
+                ):
+                    from al_sangmoo.domain.reconciliation import check_sync
+                    sync_res = await asyncio.to_thread(check_sync, auto_calibrate=True)
+                    if sync_res.get("status") == "success":
+                        self._prune_reconciled_pending_orders()
+            except Exception as sync_err:
+                logger.debug(
+                    f"[AutoPilot Cycle] Pre-entry check_sync skipped: {sync_err}"
+                )
+
         # Multi-slot fill: keep buying next unheld ranked name until slots full
         while True:
             port = get_live_portfolio()
             holdings = port.get("holdings", [])
             sats = satellite_holdings(holdings)
-            held = {str(h.get("ticker", "")).upper() for h in holdings}
+            held = {
+                str(h.get("ticker", "")).upper()
+                for h in holdings
+                if str(h.get("status", "HOLDING")).upper() not in ("SOLD", "CLOSED")
+                and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
+            }
 
             if len(sats) >= max_allowed_slots:
                 skipped.append({
@@ -823,7 +952,7 @@ class AutoPilotTrader:
             considered.add(ticker)
 
             # Broker SSOT: skip if already on the street book
-            broker_block = self._broker_slot_guard(ticker, max_allowed_slots)
+            broker_block = await asyncio.to_thread(self._broker_slot_guard, ticker, max_allowed_slots)
             if broker_block:
                 skipped.append(broker_block)
                 if broker_block.get("reason") in {
@@ -895,6 +1024,7 @@ class AutoPilotTrader:
                     entry_res.get("status") == "submitted"
                     or entry_res.get("reason") in {
                         "BROKER_BUY_AWAITING_RECONCILIATION",
+                        "BROKER_BUY_TIMEOUT_UNCONFIRMED",
                         "BROKER_BUY_PENDING",
                         "CASH_PROXY_SELL_PENDING",
                     }
@@ -920,11 +1050,97 @@ class AutoPilotTrader:
                 "executed": [],
             }
         else:
-            proxy_note = self._ensure_cash_proxy_parked(feed)
+            default_cash_proxy_sleeve.release_authority("AUTOPILOT_ENTRY")
+            proxy_note = await asyncio.to_thread(self._ensure_cash_proxy_parked, feed)
 
         retry_info: Optional[Dict[str, Any]] = None
 
-        if entries:
+        if pending_entry and pending_entry.get("reason") == "CASH_PROXY_SELL_PENDING":
+            default_cash_proxy_sleeve.acquire_authority("AUTOPILOT_ENTRY")
+            if session_date:
+                self._pending_entry_sessions.add(session_date)
+            if entries:
+                status = "success"
+                reason = "MULTI_SLOT_ENTRIES"
+                action = f"BOUGHT_{len(entries)}_SLOTS"
+                message = (
+                    f"C-2 멀티 슬롯 진입 {len(entries)}건 체결 "
+                    "(추가 슬롯 진입을 위한 Cash Proxy 매도 체결·동기화 대기 중)."
+                )
+            else:
+                status = "submitted"
+                reason = "CASH_PROXY_SELL_PENDING"
+                action = "SATELLITE_ORDER_PENDING"
+                message = str(
+                    pending_entry.get("message")
+                    or "Cash Proxy 매도 체결·원장 동기화 대기 중입니다."
+                )
+            logger.info(
+                f"[AutoPilot] CASH_PROXY_SELL_PENDING for {pending_entry.get('ticker')}: "
+                f"daily session {session_date or 'N/A'} NOT claimed yet; awaiting proxy sell reconciliation."
+            )
+        elif pending_entry:
+            pending_reason = str(
+                pending_entry.get("reason")
+                or "BROKER_BUY_AWAITING_RECONCILIATION"
+            )
+            port_after = get_live_portfolio()
+            holdings_after = port_after.get("holdings", [])
+            sats_after = satellite_holdings(holdings_after)
+            held_after = {
+                str(h.get("ticker", "")).upper()
+                for h in holdings_after
+                if str(h.get("status", "HOLDING")).upper() not in ("SOLD", "CLOSED")
+                and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
+            }
+            pending_ticker = str(pending_entry.get("ticker") or "").upper()
+            if pending_ticker:
+                held_after.add(pending_ticker)
+            sat_tickers_after = {
+                str(s.get("ticker", "")).upper() for s in sats_after
+            }
+            effective_sat_count = len(sats_after) + (
+                1 if pending_ticker and pending_ticker not in sat_tickers_after else 0
+            )
+            has_more_slot_work = False
+            if effective_sat_count < max_allowed_slots:
+                next_cand, _ = self._next_unheld_candidate(
+                    candidates,
+                    held=held_after,
+                    considered=set(considered),
+                    qqq_close=qqq_close,
+                    qqq_sma20=qqq_sma20,
+                    qqq_composite_rs=qqq_crs,
+                )
+                has_more_slot_work = next_cand is not None
+
+            if entries:
+                status = "success"
+                reason = "MULTI_SLOT_ENTRIES"
+                action = f"BOUGHT_{len(entries)}_SLOTS"
+                message = f"C-2 멀티 슬롯 진입 {len(entries)}건 체결. 잔여 유휴분 Cash Proxy 점검 완료."
+            else:
+                status = "submitted"
+                reason = pending_reason
+                action = "SATELLITE_ORDER_PENDING"
+                message = str(
+                    pending_entry.get("message")
+                    or "증권사 체결 및 원장 대조 대기 중입니다."
+                )
+
+            if has_more_slot_work:
+                default_cash_proxy_sleeve.acquire_authority("AUTOPILOT_ENTRY")
+                if session_date:
+                    self._pending_entry_sessions.add(session_date)
+                logger.info(
+                    f"[AutoPilot] Satellite order pending for {pending_ticker} with open slots remaining "
+                    f"({effective_sat_count}/{max_allowed_slots}): session {session_date or 'N/A'} deferred."
+                )
+            else:
+                default_cash_proxy_sleeve.release_authority("AUTOPILOT_ENTRY")
+                if enforce_entry_schedule and session_date:
+                    self._claim_session_for_day(session_date, source="AUTOPILOT", claimed_at=now_str)
+        elif entries:
             status = "success"
             reason = "MULTI_SLOT_ENTRIES"
             action = f"BOUGHT_{len(entries)}_SLOTS"
@@ -943,19 +1159,6 @@ class AutoPilotTrader:
             reason = "SLOTS_FULL"
             action = f"SLOTS_FULL_MAX_{max_allowed_slots}"
             message = skipped[0].get("message", "슬롯 만석")
-            if enforce_entry_schedule and session_date:
-                self._claim_session_for_day(session_date, source="AUTOPILOT", claimed_at=now_str)
-        elif pending_entry:
-            status = "submitted"
-            reason = str(
-                pending_entry.get("reason")
-                or "BROKER_BUY_AWAITING_RECONCILIATION"
-            )
-            action = "SATELLITE_ORDER_PENDING"
-            message = str(
-                pending_entry.get("message")
-                or "증권사 체결 및 원장 대조 대기 중입니다."
-            )
             if enforce_entry_schedule and session_date:
                 self._claim_session_for_day(session_date, source="AUTOPILOT", claimed_at=now_str)
         elif broker_snapshot_block:
@@ -1211,7 +1414,56 @@ class AutoPilotTrader:
             }
         return None
 
-    @exit_cooldown.serialized_async_satellite_transition
+    def _hold_unconfirmed_satellite_buy(
+        self,
+        ticker: str,
+        slot_rank: int,
+        shares: int,
+        exec_price: float,
+        pending_key: str,
+        client_order_id: str,
+        message: str,
+        proxy_sells: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Order state unknown (timeout/exception): keep the durable intent and stop slot filling."""
+        self._pending_proxy_orders[pending_key] = time.time()
+        try:
+            mark_satellite_order_submitted(
+                ticker=ticker,
+                side="BUY",
+                order_id="",
+                client_order_id=str(client_order_id or ""),
+            )
+        except Exception as mark_err:
+            logger.error(f"[AutoPilot] Unconfirmed BUY intent update failed for {ticker}: {mark_err}")
+        try:
+            record_execution_log(
+                ticker=ticker,
+                side="BUY",
+                quantity=float(shares),
+                price=float(exec_price),
+                order_type="AUTOPILOT_SATELLITE_ENTRY",
+                status="UNCONFIRMED",
+                message=f"Autopilot satellite entry unconfirmed (timeout/error), awaiting reconciliation: slot #{slot_rank}",
+                order_id="",
+            )
+        except Exception as audit_err:
+            logger.warning(f"[AutoPilot] Satellite BUY UNCONFIRMED audit failed for {ticker}: {audit_err}")
+        logger.warning(
+            f"[AutoPilot] {ticker} BUY unconfirmed (client_order_id={client_order_id}); "
+            "durable intent kept, slot filling halted until reconciliation."
+        )
+        return {
+            "status": "submitted",
+            "reason": "BROKER_BUY_TIMEOUT_UNCONFIRMED",
+            "ticker": ticker,
+            "slot_rank": slot_rank,
+            "order_id": None,
+            "client_order_id": client_order_id,
+            "message": message,
+            "cash_proxy_sells": proxy_sells,
+        }
+
     async def _execute_satellite_entry(
         self,
         pick: Dict[str, Any],
@@ -1220,7 +1472,45 @@ class AutoPilotTrader:
         now_str: str,
         feed: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Place one satellite buy after freeing proxy cash if needed."""
+        """
+        Place one satellite buy after freeing proxy cash if needed.
+
+        Broker/DB work runs in a worker thread that holds the satellite transition
+        mutex there, so the event loop never blocks on KIS HTTP calls or on a mutex
+        held by the Guardian thread. Only the WebSocket broadcasts run on the loop.
+        """
+        res = await asyncio.to_thread(
+            self._execute_satellite_entry_sync, pick, slot_rank, holdings, now_str, feed,
+        )
+        broadcast = res.pop("_broadcast", None)
+        if broadcast:
+            trade_record, fresh_port = broadcast
+            ticker = str(trade_record.get("ticker", "")).upper()
+            await hub.broadcast(EventType.AUTOPILOT_BUY, trade_record)
+            await hub.broadcast_delta(EventType.POSITION_DELTA, {
+                "ticker": ticker,
+                "action": "BUY",
+                "holding": next(
+                    (
+                        h for h in (fresh_port.get("holdings") or [])
+                        if str(h.get("ticker", "")).upper() == ticker
+                    ),
+                    None,
+                ),
+            })
+            await hub.broadcast(EventType.PORTFOLIO_UPDATE, fresh_port)
+        return res
+
+    @exit_cooldown.serialized_satellite_transition
+    def _execute_satellite_entry_sync(
+        self,
+        pick: Dict[str, Any],
+        slot_rank: int,
+        holdings: List[Dict[str, Any]],
+        now_str: str,
+        feed: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous body of _execute_satellite_entry (runs off the event loop)."""
         ticker = str(pick.get("ticker", "")).upper()
         ticker_name = pick.get("name", ticker)
         sizing = pick.get("sizing") or {}
@@ -1235,9 +1525,22 @@ class AutoPilotTrader:
                 "slot_rank": slot_rank,
                 "message": "당일 위성 청산이 감지되어 다음 세션까지 신규 위성 진입을 차단합니다.",
             }
+        self._prune_reconciled_pending_orders()
         pending_key = f"BUY:{ticker}"
         pending_at = self._pending_proxy_orders.get(pending_key, 0.0)
-        if pending_at and (time.time() - pending_at) < self._pending_order_ttl_sec:
+        has_durable_buy_intent = False
+        if default_kis_broker.is_configured():
+            try:
+                has_durable_buy_intent = any(
+                    str(row.get("side") or "").upper() == "BUY"
+                    and str(row.get("ticker") or "").upper() == ticker
+                    for row in get_satellite_order_intents()
+                )
+            except Exception:
+                has_durable_buy_intent = False
+        if has_durable_buy_intent or (
+            pending_at and (time.time() - pending_at) < self._pending_order_ttl_sec
+        ):
             return {
                 "status": "skipped",
                 "reason": "BROKER_BUY_PENDING",
@@ -1290,12 +1593,24 @@ class AutoPilotTrader:
         )
         if exec_price > 0 and total_equity_val > 0:
             max_allowed_shares = int((total_equity_val * slot_wt) // exec_price)
-            if max_allowed_shares > 0 and shares > max_allowed_shares:
+            if shares > max_allowed_shares:
                 logger.info(
                     f"[AutoPilot Sizing Adjust] Clamping {ticker} shares {shares} -> {max_allowed_shares} "
                     f"due to live price ${exec_price:.2f} vs feed price ${cur_price:.2f}"
                 )
                 shares = max_allowed_shares
+
+        if shares <= 0:
+            return {
+                "status": "skipped",
+                "reason": "ZERO_SHARES",
+                "ticker": ticker,
+                "slot_rank": slot_rank,
+                "message": (
+                    f"{ticker} 매수 산출 수량이 0주입니다 "
+                    f"(주당 가격 ${exec_price:.2f} > 슬롯#{slot_rank} 예산 ${total_equity_val * slot_wt:.2f})."
+                ),
+            }
 
         needed_usd = round(float(shares) * float(exec_price) * 1.005, 2)
         shortfall = max(0.0, needed_usd - max(0.0, port_cash))
@@ -1306,6 +1621,7 @@ class AutoPilotTrader:
             x.get("status") in {"SUBMITTED_AWAITING_RECONCILIATION", "PERSISTENT_ORDER_PENDING"}
             for x in proxy_sells
         ):
+            default_cash_proxy_sleeve.acquire_authority("AUTOPILOT_ENTRY")
             return {
                 "status": "skipped",
                 "reason": "CASH_PROXY_SELL_PENDING",
@@ -1329,6 +1645,34 @@ class AutoPilotTrader:
                 if x.get("fill_price") is not None
             )
         total_avail_cash = port_cash + cash_raised
+        sold_proxy_by_ticker: Dict[str, float] = {}
+        for x in proxy_sells:
+            if x.get("fill_price") is not None or not default_kis_broker.is_configured():
+                sym_x = str(x.get("ticker") or "").upper()
+                sold_proxy_by_ticker[sym_x] = sold_proxy_by_ticker.get(sym_x, 0.0) + float(x.get("qty") or 0.0)
+        remaining_proxy_qty = sum(
+            max(0.0, _holding_qty(holdings, proxy_sym) - sold_proxy_by_ticker.get(proxy_sym, 0.0))
+            for proxy_sym in (CASH_PROXY_TICKER, "QLD")
+        )
+        if total_avail_cash < needed_usd and exec_price > 0 and remaining_proxy_qty <= 1e-9:
+            unit_cost_with_buffer = round(float(exec_price) * 1.005, 2)
+            affordable_shares = (
+                int(max(0.0, total_avail_cash) // unit_cost_with_buffer)
+                if unit_cost_with_buffer > 0
+                else 0
+            )
+            while (
+                affordable_shares > 0
+                and round(float(affordable_shares) * float(exec_price) * 1.005, 2) > total_avail_cash
+            ):
+                affordable_shares -= 1
+            if affordable_shares >= 1:
+                logger.info(
+                    f"[AutoPilot Sizing Adjust] Clamping {ticker} shares {shares} -> {affordable_shares} "
+                    f"to fit available cash ${total_avail_cash:.2f} (needed ${needed_usd:.2f})"
+                )
+                shares = min(shares, affordable_shares)
+                needed_usd = round(float(shares) * float(exec_price) * 1.005, 2)
         if total_avail_cash < needed_usd:
             return {
                 "status": "skipped",
@@ -1374,6 +1718,39 @@ class AutoPilotTrader:
         broker_msg = "시뮬레이션 모드 매수 접수"
 
         if default_kis_broker.is_configured():
+            # Claim the durable intent BEFORE the POST (same contract as the Guardian):
+            # a crash or timeout after the request leaves a record reconciliation can resolve.
+            try:
+                claimed = claim_satellite_order_intent(
+                    ticker=ticker,
+                    side="BUY",
+                    quantity=float(shares),
+                    price=exec_price,
+                    owner="AUTOPILOT",
+                    exchange=ex_cd,
+                    client_order_id=client_order_id,
+                    baseline_quantity=0.0,
+                )
+            except Exception as claim_err:
+                logger.error(f"[AutoPilot] Satellite BUY intent claim failed for {ticker}: {claim_err}")
+                return {
+                    "status": "skipped",
+                    "reason": "BROKER_INTENT_CLAIM_FAILED",
+                    "ticker": ticker,
+                    "slot_rank": slot_rank,
+                    "message": "주문 의도(intent) 저장 실패로 주문을 전송하지 않았습니다.",
+                    "cash_proxy_sells": proxy_sells,
+                }
+            if not claimed:
+                return {
+                    "status": "skipped",
+                    "reason": "BROKER_BUY_PENDING",
+                    "ticker": ticker,
+                    "slot_rank": slot_rank,
+                    "message": "증권사 매수 체결·원장 동기화 대기 중입니다.",
+                    "cash_proxy_sells": proxy_sells,
+                }
+
             try:
                 broker_res = default_kis_broker.place_order(
                     ticker=ticker,
@@ -1384,73 +1761,90 @@ class AutoPilotTrader:
                     exchange=ex_cd,
                     client_order_id=client_order_id,
                 )
-                order_id = broker_res.get("order_id")
-                broker_status = broker_res.get("status", "error")
-                broker_msg = broker_res.get("broker_message", broker_res.get("message", ""))
-                if not is_broker_order_ack(broker_status):
-                    clear_satellite_order_intent(ticker, side="BUY")
+            except Exception as ex_err:
+                # The request may have reached KIS before failing: keep the intent so
+                # the slot is not refilled with another candidate (double allocation).
+                logger.error(f"[AutoPilot KIS Order Error] {ex_err}")
+                return self._hold_unconfirmed_satellite_buy(
+                    ticker=ticker,
+                    slot_rank=slot_rank,
+                    shares=shares,
+                    exec_price=exec_price,
+                    pending_key=pending_key,
+                    client_order_id=client_order_id,
+                    message=f"주문 전송 중 예외 발생({ex_err}). 원장 대조 전까지 추가 진입을 보류합니다.",
+                    proxy_sells=proxy_sells,
+                )
+
+            order_id = broker_res.get("order_id")
+            broker_status = broker_res.get("status", "error")
+            broker_msg = broker_res.get("broker_message", broker_res.get("message", ""))
+            effective_cid = str(broker_res.get("client_order_id") or client_order_id)
+            if not is_broker_order_ack(broker_status):
+                if "TIMEOUT" in str(broker_res.get("reason") or "").upper():
+                    return self._hold_unconfirmed_satellite_buy(
+                        ticker=ticker,
+                        slot_rank=slot_rank,
+                        shares=shares,
+                        exec_price=exec_price,
+                        pending_key=pending_key,
+                        client_order_id=effective_cid,
+                        message=broker_msg or "주문 HTTP 타임아웃: 체결 여부 미확인. 원장 대조 전까지 추가 진입을 보류합니다.",
+                        proxy_sells=proxy_sells,
+                    )
+                clear_satellite_order_intent(ticker, side="BUY")
+                if str(broker_res.get("reason") or "").upper() == "INFLIGHT_DUPLICATE":
+                    # Another caller is sending the same BUY right now; never refill the slot.
                     return {
                         "status": "skipped",
-                        "reason": str(broker_status or "BROKER_ORDER_NOT_ACKED"),
+                        "reason": "BROKER_BUY_PENDING",
                         "ticker": ticker,
                         "slot_rank": slot_rank,
-                        "message": broker_msg or "증권사 주문 확인 실패. 로컬 원장에 매수를 기록하지 않았습니다.",
-                        "client_order_id": broker_res.get("client_order_id") or client_order_id,
+                        "message": broker_msg or "동일 종목 매수 주문이 이미 전송 중입니다.",
                         "cash_proxy_sells": proxy_sells,
                     }
-                if broker_status != "filled":
-                    self._pending_proxy_orders[pending_key] = time.time()
-                    # Patch 1: Register satellite intent to avoid reconciliation treating it as untracked external position
-                    clear_satellite_order_intent(ticker, side="BUY")
-                    claim_satellite_order_intent(
-                        ticker=ticker,
-                        side="BUY",
-                        quantity=float(shares),
-                        price=exec_price,
-                        owner="AUTOPILOT",
-                        exchange=ex_cd,
-                        client_order_id=str(broker_res.get("client_order_id") or client_order_id),
-                        baseline_quantity=0.0,
-                    )
+                return {
+                    "status": "skipped",
+                    "reason": str(broker_status or "BROKER_ORDER_NOT_ACKED"),
+                    "ticker": ticker,
+                    "slot_rank": slot_rank,
+                    "message": broker_msg or "증권사 주문 확인 실패. 로컬 원장에 매수를 기록하지 않았습니다.",
+                    "client_order_id": effective_cid,
+                    "cash_proxy_sells": proxy_sells,
+                }
+            if broker_status != "filled":
+                self._pending_proxy_orders[pending_key] = time.time()
+                try:
                     mark_satellite_order_submitted(
                         ticker=ticker,
                         side="BUY",
                         order_id=str(order_id or ""),
-                        client_order_id=str(broker_res.get("client_order_id") or client_order_id),
+                        client_order_id=effective_cid,
                     )
-                    try:
-                        record_execution_log(
-                            ticker=ticker,
-                            side="BUY",
-                            quantity=float(shares),
-                            price=float(exec_price),
-                            order_type="AUTOPILOT_SATELLITE_ENTRY",
-                            status="SUBMITTED",
-                            message=f"Autopilot C-2 satellite entry submitted, awaiting fill: slot #{slot_rank}",
-                            order_id=str(order_id or ""),
-                        )
-                    except Exception as audit_err:
-                        logger.warning(
-                            f"[AutoPilot] Satellite BUY SUBMITTED audit failed for {ticker}: {audit_err}"
-                        )
-                    return {
-                        "status": "submitted",
-                        "reason": "BROKER_BUY_AWAITING_RECONCILIATION",
-                        "ticker": ticker,
-                        "slot_rank": slot_rank,
-                        "order_id": order_id,
-                        "message": broker_msg or "증권사 매수 접수 후 체결 동기화 대기 중입니다.",
-                        "cash_proxy_sells": proxy_sells,
-                    }
-            except Exception as ex_err:
-                clear_satellite_order_intent(ticker, side="BUY")
-                logger.error(f"[AutoPilot KIS Order Error] {ex_err}")
+                except Exception as mark_err:
+                    logger.error(f"[AutoPilot] Satellite BUY intent update failed for {ticker}: {mark_err}")
+                try:
+                    record_execution_log(
+                        ticker=ticker,
+                        side="BUY",
+                        quantity=float(shares),
+                        price=float(exec_price),
+                        order_type="AUTOPILOT_SATELLITE_ENTRY",
+                        status="SUBMITTED",
+                        message=f"Autopilot C-2 satellite entry submitted, awaiting fill: slot #{slot_rank}",
+                        order_id=str(order_id or ""),
+                    )
+                except Exception as audit_err:
+                    logger.warning(
+                        f"[AutoPilot] Satellite BUY SUBMITTED audit failed for {ticker}: {audit_err}"
+                    )
                 return {
-                    "status": "skipped",
-                    "reason": "BROKER_ORDER_FAILED",
+                    "status": "submitted",
+                    "reason": "BROKER_BUY_AWAITING_RECONCILIATION",
                     "ticker": ticker,
                     "slot_rank": slot_rank,
-                    "message": str(ex_err),
+                    "order_id": order_id,
+                    "message": broker_msg or "증권사 매수 접수 후 체결 동기화 대기 중입니다.",
                     "cash_proxy_sells": proxy_sells,
                 }
 
@@ -1503,19 +1897,6 @@ class AutoPilotTrader:
         self.last_action = f"BOUGHT_{ticker}_{shares}SHARES_SLOT{slot_rank}"
 
         fresh_port = sync_portfolio_prices()
-        await hub.broadcast(EventType.AUTOPILOT_BUY, trade_record)
-        await hub.broadcast_delta(EventType.POSITION_DELTA, {
-            "ticker": ticker,
-            "action": "BUY",
-            "holding": next(
-                (
-                    h for h in (fresh_port.get("holdings") or [])
-                    if str(h.get("ticker", "")).upper() == ticker
-                ),
-                None,
-            ),
-        })
-        await hub.broadcast(EventType.PORTFOLIO_UPDATE, fresh_port)
 
         logger.info(
             f"[AutoPilot] Slot#{slot_rank} buy: {ticker} {shares} @ ${exec_price} "
@@ -1528,26 +1909,14 @@ class AutoPilotTrader:
             "slot_rank": slot_rank,
             "trade": trade_record,
             "timestamp": now_str,
+            # Consumed (popped) by the async wrapper, which broadcasts on the event loop.
+            "_broadcast": (trade_record, fresh_port),
         }
 
     def _leverage_mode_now(self) -> bool:
+        # Shared with the Guardian: one cached VIX quote and a same-session deleverage latch.
         try:
-            spy = fetch_spy_trend_regime()
-            vix = None
-            try:
-                import yfinance as yf
-                hist = yf.Ticker("^VIX").history(period="5d")
-                if hist is not None and not hist.empty:
-                    vix = float(hist["Close"].iloc[-1])
-            except Exception:
-                vix = None
-            return bool(
-                evaluate_dynamic_leverage(
-                    spy_close=spy.get("spy_close"),
-                    spy_sma200=spy.get("spy_sma200"),
-                    vix=vix,
-                ).get("leverage_mode")
-            )
+            return current_leverage_mode()
         except Exception:
             return False
 
@@ -1578,6 +1947,14 @@ class AutoPilotTrader:
         Executes both SELL (delever / trim) and BUY (park) when auto-buy enabled.
         """
         del feed  # reserved for future feed-driven price hints
+        self._prune_reconciled_pending_orders()
+        if is_satellite_entry_in_progress():
+            return {
+                "status": "SKIPPED_PENDING_SATELLITE_ORDER",
+                "reason": "SATELLITE_ENTRY_IN_PROGRESS",
+                "actions": [],
+                "executed": [],
+            }
         port = get_live_portfolio()
         holdings = list(port.get("holdings", []))
         equity = float(port.get("total_equity_usd") or port.get("total_value") or 7500.0)
@@ -1594,7 +1971,7 @@ class AutoPilotTrader:
         max_slots = MAX_SLOTS_BULL if is_bull else MAX_SLOTS_BEAR
 
         plan = build_cash_proxy_plan(
-            total_equity_usd=equity,
+            total_equity_usd=session_sizing_equity(equity),
             holdings=holdings,
             cash_usd=cash,
             leverage_mode=leverage_on,
@@ -1654,11 +2031,7 @@ class AutoPilotTrader:
                     owner="AUTOPILOT_ALIGN",
                     exchange=resolve_order_exchange(ticker),
                     client_order_id=client_order_id,
-                    baseline_quantity=sum(
-                        float(h.get("quantity") or 0.0)
-                        for h in holdings
-                        if str(h.get("ticker") or "").upper() == ticker
-                    ),
+                    baseline_quantity=_holding_qty(holdings, ticker),
                 ):
                     executed.append({
                         **act,
@@ -1791,6 +2164,7 @@ class AutoPilotTrader:
         self, needed_usd: float, holdings: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
         """Sell QLD then QQQ to raise cash for a satellite buy."""
+        self._prune_reconciled_pending_orders()
         qqq_px = self._etf_price(CASH_PROXY_TICKER)
         qld_px = self._etf_price("QLD")
         plan = raise_cash_from_proxy(
@@ -1799,6 +2173,8 @@ class AutoPilotTrader:
             qqq_price=qqq_px,
             qld_price=qld_px,
         )
+        if plan:
+            default_cash_proxy_sleeve.acquire_authority("AUTOPILOT_ENTRY")
         executed: List[Dict[str, Any]] = []
         for act in plan:
             ticker = act["ticker"]
@@ -1821,11 +2197,7 @@ class AutoPilotTrader:
                 owner="AUTOPILOT_FREE_CASH",
                 exchange=resolve_order_exchange(ticker),
                 client_order_id=client_order_id,
-                baseline_quantity=sum(
-                    float(h.get("quantity") or 0.0)
-                    for h in holdings
-                    if str(h.get("ticker") or "").upper() == ticker
-                ),
+                baseline_quantity=_holding_qty(holdings, ticker),
             ):
                 executed.append({
                     **act,

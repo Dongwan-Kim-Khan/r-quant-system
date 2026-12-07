@@ -150,11 +150,10 @@ class TestChallengerEmpiricalVerification(unittest.TestCase):
         
         def run_dashboard_task(thread_id):
             try:
-                with patch('yfinance.download', side_effect=mock_download):
-                    tmp_out = os.path.join(tempfile.gettempdir(), f"test_dash_{thread_id}.json")
-                    res = generate_dashboard_feed.build_dashboard_data(output_file=tmp_out)
-                    with lock:
-                        payloads.append((thread_id, res))
+                tmp_out = os.path.join(tempfile.gettempdir(), f"test_dash_{thread_id}.json")
+                res = generate_dashboard_feed.build_dashboard_data(output_file=tmp_out)
+                with lock:
+                    payloads.append((thread_id, res))
             except Exception as e:
                 with lock:
                     errors.append((thread_id, str(e)))
@@ -166,10 +165,13 @@ class TestChallengerEmpiricalVerification(unittest.TestCase):
             threads.append(t)
 
         start_time = time.time()
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=90)
+        # Patched once around the threads: patch() entered from 16 threads at once unwinds out of
+        # order and leaves yfinance.download mocked for every test that runs afterwards.
+        with patch('yfinance.download', side_effect=mock_download):
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=90)
         elapsed = time.time() - start_time
 
         self.assertEqual(len(errors), 0, f'Concurrency errors encountered: {errors}')

@@ -4,12 +4,14 @@ SQLite Persistence Repository Layer with WAL Mode, Atomic Transactions & CQRS De
 import os
 import re
 import sqlite3
+import tempfile
 import threading
-import pandas as pd
+
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import yfinance as yf
-from al_sangmoo.core.config import DB_FILE, CHARTS_DIR
+from al_sangmoo.core.config import DB_FILE, CHARTS_DIR, PRODUCTION_DB_FILE
+from al_sangmoo.core.frames import flatten_price_columns
 from al_sangmoo.core.constants import (
     HARD_STOP_PCT,
     TRAILING_ACTIVATE_PCT,
@@ -40,6 +42,15 @@ class ManagedConnection(sqlite3.Connection):
 def get_connection(timeout: float = 30.0, db_path: str = None) -> sqlite3.Connection:
     """Returns an isolated SQLite connection configured with WAL mode, pragmas, and auto-closing factory."""
     target_db = db_path or os.environ.get("AL_SANGMOO_DB_PATH") or str(DB_FILE)
+    if os.environ.get("PYTEST_CURRENT_TEST") and not db_path:
+        root_db = os.path.abspath(str(PRODUCTION_DB_FILE)).replace("\\", "/").lower()
+        target_abs = os.path.abspath(str(target_db)).replace("\\", "/").lower()
+        if target_abs == root_db and not os.environ.get("ALLOW_LIVE_DB_IN_TEST"):
+            fallback_test_db = os.environ.get("AL_SANGMOO_TEST_FALLBACK_DB")
+            if not fallback_test_db:
+                fallback_test_db = os.path.join(tempfile.gettempdir(), "pytest_quant_trades_guard.db")
+                os.environ["AL_SANGMOO_TEST_FALLBACK_DB"] = fallback_test_db
+            target_db = fallback_test_db
     if str(target_db) != ":memory:":
         parent_dir = os.path.dirname(os.path.abspath(str(target_db)))
         if parent_dir:
@@ -60,6 +71,15 @@ _INIT_LOCK = threading.Lock()
 def init_database(force: bool = False) -> None:
     """Ensures all required tables exist."""
     target_db = os.environ.get("AL_SANGMOO_DB_PATH") or str(DB_FILE)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        root_db = os.path.abspath(str(PRODUCTION_DB_FILE)).replace("\\", "/").lower()
+        target_abs = os.path.abspath(str(target_db)).replace("\\", "/").lower()
+        if target_abs == root_db and not os.environ.get("ALLOW_LIVE_DB_IN_TEST"):
+            fallback_test_db = os.environ.get("AL_SANGMOO_TEST_FALLBACK_DB")
+            if not fallback_test_db:
+                fallback_test_db = os.path.join(tempfile.gettempdir(), "pytest_quant_trades_guard.db")
+                os.environ["AL_SANGMOO_TEST_FALLBACK_DB"] = fallback_test_db
+            target_db = fallback_test_db
     if not force and target_db in _INITIALIZED_DBS and (target_db == ":memory:" or os.path.exists(target_db)):
         return
     with _INIT_LOCK:
@@ -67,6 +87,7 @@ def init_database(force: bool = False) -> None:
             return
         _do_init_database(target_db)
         _INITIALIZED_DBS.add(target_db)
+
 
 def _do_init_database(target_db: str) -> None:
     with get_connection(db_path=target_db) as conn:
@@ -206,6 +227,35 @@ def _do_init_database(target_db: str) -> None:
         )
         """)
         cursor.execute("""
+        CREATE TABLE IF NOT EXISTS leverage_deleverage_sessions (
+            session_date TEXT PRIMARY KEY,
+            delevered_at TEXT NOT NULL,
+            reason TEXT DEFAULT ''
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS leverage_overlay_mode (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            leverage_mode INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS autopilot_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL,
+            broker_mode TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS proxy_sizing_sessions (
+            session_date TEXT PRIMARY KEY,
+            equity_usd REAL NOT NULL,
+            recorded_at TEXT NOT NULL
+        )
+        """)
+        cursor.execute("""
         CREATE TABLE IF NOT EXISTS proxy_order_intents (
             ticker TEXT PRIMARY KEY,
             side TEXT NOT NULL,
@@ -254,6 +304,7 @@ def _do_init_database(target_db: str) -> None:
             unrealized_pnl_krw REAL DEFAULT NULL,
             total_pnl_usd REAL DEFAULT NULL,
             total_pnl_pct REAL DEFAULT NULL,
+            initial_capital_usd REAL DEFAULT NULL,
             usd_krw_rate REAL DEFAULT 1380,
             source TEXT,
             mode TEXT,
@@ -276,6 +327,7 @@ def _do_init_database(target_db: str) -> None:
             "ALTER TABLE account_snapshot ADD COLUMN unrealized_pnl_krw REAL DEFAULT NULL",
             "ALTER TABLE account_snapshot ADD COLUMN total_pnl_usd REAL DEFAULT NULL",
             "ALTER TABLE account_snapshot ADD COLUMN total_pnl_pct REAL DEFAULT NULL",
+            "ALTER TABLE account_snapshot ADD COLUMN initial_capital_usd REAL DEFAULT NULL",
             "ALTER TABLE my_portfolio ADD COLUMN max_gain_pct REAL DEFAULT 0",
             "ALTER TABLE my_portfolio ADD COLUMN peak_high REAL DEFAULT 0",
             "ALTER TABLE my_portfolio ADD COLUMN kijun_26 REAL DEFAULT 0",
@@ -333,13 +385,16 @@ def save_account_snapshot(snapshot: dict) -> None:
         except Exception:
             total_pnl_pct = None
 
+    init_cap_val = snapshot.get("initial_capital_usd")
+    if init_cap_val is not None:
+        try:
+            init_cap_val = round(float(init_cap_val), 2)
+        except Exception:
+            init_cap_val = None
+
+    # *_usd fields are already USD (KIS KRW fields are converted at the broker boundary);
+    # re-guessing the currency from magnitude here would shrink a real >$5,000 PnL ~1380x.
     fx_rate = float(snapshot.get("usd_krw_rate") or DEFAULT_USD_KRW_RATE) or DEFAULT_USD_KRW_RATE
-    if abs(realized_val) > 5000.0:
-        realized_val = round(realized_val / fx_rate, 2)
-    if abs(unrealized_val) > 5000.0:
-        unrealized_val = round(unrealized_val / fx_rate, 2)
-    if total_pnl_val is not None and abs(total_pnl_val) > 5000.0:
-        total_pnl_val = round(total_pnl_val / fx_rate, 2)
     init_database()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
@@ -348,9 +403,9 @@ def save_account_snapshot(snapshot: dict) -> None:
             INSERT INTO account_snapshot (
                 id, total_equity_usd, cash_available_usd, stock_eval_usd,
                 realized_pnl_usd, unrealized_pnl_usd, unrealized_pnl_pct, unrealized_pnl_krw,
-                total_pnl_usd, total_pnl_pct,
+                total_pnl_usd, total_pnl_pct, initial_capital_usd,
                 usd_krw_rate, source, mode, updated_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 total_equity_usd = excluded.total_equity_usd,
                 cash_available_usd = excluded.cash_available_usd,
@@ -361,6 +416,7 @@ def save_account_snapshot(snapshot: dict) -> None:
                 unrealized_pnl_krw = excluded.unrealized_pnl_krw,
                 total_pnl_usd = excluded.total_pnl_usd,
                 total_pnl_pct = excluded.total_pnl_pct,
+                initial_capital_usd = COALESCE(excluded.initial_capital_usd, account_snapshot.initial_capital_usd),
                 usd_krw_rate = excluded.usd_krw_rate,
                 source = excluded.source,
                 mode = excluded.mode,
@@ -376,6 +432,7 @@ def save_account_snapshot(snapshot: dict) -> None:
                 unrealized_krw,
                 total_pnl_val,
                 total_pnl_pct,
+                init_cap_val,
                 fx_rate,
                 str(snapshot.get("source") or "KIS"),
                 str(snapshot.get("mode") or ""),
@@ -391,15 +448,7 @@ def load_account_snapshot() -> dict:
         row = conn.execute("SELECT * FROM account_snapshot WHERE id = 1").fetchone()
         if not row:
             return {}
-        d = dict(row)
-        fx_rate = float(d.get("usd_krw_rate") or DEFAULT_USD_KRW_RATE) or DEFAULT_USD_KRW_RATE
-        if abs(float(d.get("realized_pnl_usd") or 0.0)) > 5000.0:
-            d["realized_pnl_usd"] = round(float(d["realized_pnl_usd"]) / fx_rate, 2)
-        if abs(float(d.get("unrealized_pnl_usd") or 0.0)) > 5000.0:
-            d["unrealized_pnl_usd"] = round(float(d["unrealized_pnl_usd"]) / fx_rate, 2)
-        if d.get("total_pnl_usd") is not None and abs(float(d.get("total_pnl_usd") or 0.0)) > 5000.0:
-            d["total_pnl_usd"] = round(float(d["total_pnl_usd"]) / fx_rate, 2)
-        return d
+        return dict(row)
 
 
 def clear_account_snapshot() -> None:
@@ -523,6 +572,12 @@ def _clean_trade_reason(reason: str) -> str:
     return clean_reason[:100]
 
 
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """Take the SQLite write lock before a read-modify-write (deferred BEGIN only locks at the first DML)."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def _record_portfolio_sell_quantity_in_connection(
     conn: sqlite3.Connection,
     holding_id: int,
@@ -531,6 +586,7 @@ def _record_portfolio_sell_quantity_in_connection(
     sell_date: str = "",
     reason: str = "MANUAL_SELL",
 ) -> float:
+    _begin_immediate(conn)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT * FROM my_portfolio WHERE id = ? AND status = 'HOLDING'",
@@ -560,12 +616,14 @@ def _record_portfolio_sell_quantity_in_connection(
         UPDATE my_portfolio
         SET status = 'SOLD', sell_date = ?, sell_price = ?, current_price = ?,
             current_value = ?, pnl_pct = ?, pnl_amount = ?, exit_advice = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'HOLDING'
         """, (
             sell_date, sell_price, sell_price,
             sell_price * sold_quantity, pnl_pct, realized_pnl_amt,
             f"청산 완료 ({pnl_pct:+.2f}%) - {clean_reason}", holding_id
         ))
+        if cursor.rowcount != 1:
+            return 0.0
     else:
         remaining_cost = buy_price * remaining_quantity
         remaining_value = sell_price * remaining_quantity
@@ -653,6 +711,7 @@ def record_portfolio_ticker_sell_quantity(
         return 0.0
     init_database()
     with get_connection() as conn:
+        _begin_immediate(conn)
         cursor = conn.cursor()
         lots = cursor.execute(
             """
@@ -859,9 +918,12 @@ def get_live_portfolio() -> dict:
 
         delta_eval = round(total_eval - snap_stock_eval, 2) if snap_stock_eval > 0 else 0.0
 
-        # Exact baseline when delta_eval == 0.0 (e.g. at snapshot reconciliation time or in baseline tests);
-        # Otherwise recalculate live unrealized PnL from live evaluation.
-        if delta_eval == 0.0 and snap and snap.get("unrealized_pnl_pct") is not None and float(snap.get("unrealized_pnl_pct") or 0.0) != 0.0:
+        # When active holdings exist, pure USD mark-to-market is the SSOT for unrealized PnL;
+        # otherwise fall back to snapshot baseline.
+        if holdings and total_invested > 0:
+            unrealized_pnl_usd = round(total_eval - total_invested, 2)
+            unrealized_pnl_pct = round(((unrealized_pnl_usd) / total_invested * 100.0), 2)
+        elif delta_eval == 0.0 and snap and snap.get("unrealized_pnl_pct") is not None and float(snap.get("unrealized_pnl_pct") or 0.0) != 0.0:
             unrealized_pnl_pct = float(snap["unrealized_pnl_pct"])
             if snap.get("unrealized_pnl_usd") is not None and float(snap.get("unrealized_pnl_usd") or 0.0) != 0.0:
                 unrealized_pnl_usd = float(snap["unrealized_pnl_usd"])
@@ -903,7 +965,11 @@ def get_live_portfolio() -> dict:
             snap_pnl = lot_pnl
 
         snap_eq = float(snap.get("total_equity_usd") or (snap_stock_eval + free_cash_usd if snap_stock_eval > 0 else total_equity_usd))
-        base_account_usd = round(snap_eq - snap_pnl, 2)
+        snap_init = snap.get("initial_capital_usd")
+        if snap_init is not None and float(snap_init) > 0:
+            base_account_usd = round(float(snap_init), 2)
+        else:
+            base_account_usd = round(snap_eq - snap_pnl, 2)
         if base_account_usd <= 0:
             base_account_usd = DEFAULT_BASE_ACCOUNT_USD
 
@@ -917,7 +983,10 @@ def get_live_portfolio() -> dict:
         else:
             snap_pct = 0.0
 
-        if delta_eval == 0.0:
+        if snap_init is not None and float(snap_init) > 0:
+            cumulative_pnl_usd = round(realized_pnl_usd + unrealized_pnl_usd, 2)
+            total_cumulative_pnl_pct = round(cumulative_pnl_usd / base_account_usd * 100.0, 2) if base_account_usd > 0 else 0.0
+        elif delta_eval == 0.0:
             cumulative_pnl_usd = snap_pnl
             total_cumulative_pnl_pct = snap_pct
         else:
@@ -987,7 +1056,7 @@ def sync_portfolio_prices() -> dict:
                 live_p = default_kis_broker.get_live_price(tk)
                 if live_p is not None and live_p > 0:
                     prices_map[tk] = live_p
-    except Exception as e:
+    except Exception:
         pass
 
     # 2. Secondary Fallback: Local chart cache
@@ -1015,8 +1084,7 @@ def sync_portfolio_prices() -> dict:
             try:
                 cur_data = yf.download(tk, period="5d", interval="1d", progress=False)
                 if not cur_data.empty:
-                    if isinstance(cur_data.columns, pd.MultiIndex):
-                        cur_data.columns = cur_data.columns.get_level_values(0)
+                    flatten_price_columns(cur_data)
                     return tk, float(cur_data.iloc[-1]['Close'])
             except Exception:
                 pass
@@ -1366,6 +1434,107 @@ def has_autopilot_entry_session(session_date: str) -> bool:
             (str(session_date or "").strip(),),
         ).fetchone()
         return row is not None
+
+
+def record_leverage_deleverage(session_date: str, reason: str = "") -> None:
+    """Latch the QLD overlay off for a US session (survives restarts; first record wins)."""
+    init_database()
+    day = str(session_date or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ValueError("session_date must use YYYY-MM-DD")
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO leverage_deleverage_sessions (session_date, delevered_at, reason) "
+            "VALUES (?, ?, ?)",
+            (day, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), str(reason or "")[:200]),
+        )
+        conn.commit()
+
+
+def has_leverage_deleverage(session_date: str) -> bool:
+    init_database()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM leverage_deleverage_sessions WHERE session_date = ? LIMIT 1",
+            (str(session_date or "").strip(),),
+        ).fetchone()
+        return row is not None
+
+
+def save_leverage_mode(mode: bool) -> None:
+    init_database()
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO leverage_overlay_mode (id, leverage_mode, updated_at) VALUES (1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET leverage_mode = excluded.leverage_mode, "
+            "updated_at = excluded.updated_at",
+            (1 if mode else 0, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+
+
+def load_leverage_mode() -> "bool | None":
+    init_database()
+    with get_connection() as conn:
+        row = conn.execute("SELECT leverage_mode FROM leverage_overlay_mode WHERE id = 1").fetchone()
+        return None if row is None else bool(row[0])
+
+
+def save_autopilot_setting(enabled: bool, broker_mode: str) -> None:
+    """Remember the operator's last AutoPilot ON/OFF choice and the broker mode it was made in."""
+    init_database()
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO autopilot_settings (id, enabled, broker_mode, updated_at) VALUES (1, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, "
+            "broker_mode = excluded.broker_mode, updated_at = excluded.updated_at",
+            (
+                1 if enabled else 0,
+                str(broker_mode or "").strip().lower(),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.commit()
+
+
+def load_autopilot_setting() -> "dict | None":
+    init_database()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT enabled, broker_mode, updated_at FROM autopilot_settings WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return {"enabled": bool(row[0]), "broker_mode": str(row[1] or ""), "updated_at": str(row[2] or "")}
+
+
+def record_proxy_sizing_equity(session_date: str, equity_usd: float) -> float:
+    """Anchor the cash-proxy sizing equity for a US session; the first record wins."""
+    init_database()
+    day = str(session_date or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ValueError("session_date must use YYYY-MM-DD")
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_sizing_sessions (session_date, equity_usd, recorded_at) "
+            "VALUES (?, ?, ?)",
+            (day, float(equity_usd), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT equity_usd FROM proxy_sizing_sessions WHERE session_date = ?", (day,)
+        ).fetchone()
+        return float(row[0])
+
+
+def load_proxy_sizing_equity(session_date: str) -> "float | None":
+    init_database()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT equity_usd FROM proxy_sizing_sessions WHERE session_date = ?",
+            (str(session_date or "").strip(),),
+        ).fetchone()
+        return None if row is None else float(row[0])
 
 
 def claim_proxy_order_intent(

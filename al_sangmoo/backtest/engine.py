@@ -1,15 +1,13 @@
 """
 Institutional Friction-Aware Vectorized Quantitative Backtest Engine.
 """
-import os
-import sys
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from datetime import datetime
 from typing import Dict, Any, List, Union
 
 from al_sangmoo.core.constants import STOP_LOSS_PCT, TAKE_PROFIT_PCT
+from al_sangmoo.core.frames import flatten_price_columns
 from al_sangmoo.domain.quant.ichimoku import calculate_ichimoku_indicators
 
 def run_backtest_simulation(
@@ -31,8 +29,7 @@ def run_backtest_simulation(
         df = yf.download(ticker_name, period=period, interval="1d", progress=False)
         if df.empty:
             raise ValueError(f"No price data found for ticker: {ticker_name}")
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
+        flatten_price_columns(df)
     else:
         df = data.copy()
 

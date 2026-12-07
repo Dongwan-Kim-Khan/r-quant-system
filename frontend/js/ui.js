@@ -385,10 +385,12 @@ export const UI = {
         const m = macro || (this.latestDashboardData && this.latestDashboardData.macro) || {};
         const mg = m.macro_gauges || {};
         const lev = (slotSummary && slotSummary.leverage) || m.leverage || {};
-        const spyClose = Number(lev.spy_close || 760.79);
-        const spySma = Number(lev.spy_sma200 || 713.42);
-        const spyDiff = spySma > 0 ? ((spyClose - spySma) / spySma * 100).toFixed(1) : "0.0";
-        const qqqClose = Number(m.qqq_close || (slotSummary && slotSummary.qqq_close) || 709.76);
+        // No hard-coded market prices: a missing value hides the item instead of faking it.
+        const spyClose = Number(lev.spy_close);
+        const spySma = Number(lev.spy_sma200);
+        const hasSpy = Number.isFinite(spyClose) && spyClose > 0 && Number.isFinite(spySma) && spySma > 0;
+        const spyDiff = hasSpy ? ((spyClose - spySma) / spySma * 100).toFixed(1) : null;
+        const qqqClose = Number(m.qqq_close || (slotSummary && slotSummary.qqq_close));
 
         const items = [];
 
@@ -404,7 +406,8 @@ export const UI = {
         }
 
         // 2. Core Regime Indicator
-        items.push(`<span class="media-wall-item"><strong style="color:${isBullRegime ? '#34d399' : '#f87171'};">[${isBullRegime ? 'BULL REGIME' : 'BEAR REGIME'}]</strong> SPY≥SMA200 (${isBullRegime ? '+' : ''}${spyDiff}%)</span>`);
+        const regimeDiff = spyDiff !== null ? ` (${isBullRegime ? '+' : ''}${spyDiff}%)` : '';
+        items.push(`<span class="media-wall-item"><strong style="color:${isBullRegime ? '#34d399' : '#f87171'};">[${isBullRegime ? 'BULL REGIME' : 'BEAR REGIME'}]</strong> SPY≥SMA200${regimeDiff}</span>`);
 
         // 3. Real-time Trade Alerts (방금 발생한 거래만 표시, 시간 경과 후 자동 소멸)
         const trades = [...(this.recentTradesQueue || [])];
@@ -426,15 +429,22 @@ export const UI = {
         }
 
         // 4. Financial Macro Climate Gauges
-        if (mg.us10y) items.push(`<span class="media-wall-item"><span>US10Y:</span> <strong style="color:#f87171;">${mg.us10y.val}%</strong></span>`);
-        if (mg.dxy) items.push(`<span class="media-wall-item"><span>DXY:</span> <strong style="color:#38bdf8;">${mg.dxy.val}</strong></span>`);
-        if (mg.vix) items.push(`<span class="media-wall-item"><span>VIX:</span> <strong style="color:#34d399;">${mg.vix.val}</strong></span>`);
-        if (mg.wti) items.push(`<span class="media-wall-item"><span>WTI:</span> <strong style="color:#f87171;">$${mg.wti.val}</strong></span>`);
-        if (mg.gold) items.push(`<span class="media-wall-item"><span>GOLD:</span> <strong style="color:#fbbf24;">$${mg.gold.val}</strong></span>`);
+        // Placeholder gauges (server fetch failed) carry live === false and are labelled as delayed.
+        const gauge = (g, label, color, prefix = '', suffix = '') => {
+            const v = Number(g && g.val);
+            if (!g || !Number.isFinite(v)) return;
+            const stale = g.live === false ? ' <span style="color:#94a3b8;">(지연)</span>' : '';
+            items.push(`<span class="media-wall-item"><span>${label}:</span> <strong style="color:${color};">${prefix}${v}${suffix}</strong>${stale}</span>`);
+        };
+        gauge(mg.us10y, 'US10Y', '#f87171', '', '%');
+        gauge(mg.dxy, 'DXY', '#38bdf8');
+        gauge(mg.vix, 'VIX', '#34d399');
+        gauge(mg.wti, 'WTI', '#f87171', '$');
+        gauge(mg.gold, 'GOLD', '#fbbf24', '$');
 
         // 5. Benchmarks
-        items.push(`<span class="media-wall-item"><span>S&amp;P 500:</span> <strong style="color:#38bdf8;">$${spyClose.toFixed(2)}</strong> (SMA200: $${spySma.toFixed(2)})</span>`);
-        items.push(`<span class="media-wall-item"><span>QQQ:</span> <strong style="color:#c084fc;">$${qqqClose.toFixed(2)}</strong></span>`);
+        if (hasSpy) items.push(`<span class="media-wall-item"><span>S&amp;P 500:</span> <strong style="color:#38bdf8;">$${spyClose.toFixed(2)}</strong> (SMA200: $${spySma.toFixed(2)})</span>`);
+        if (Number.isFinite(qqqClose) && qqqClose > 0) items.push(`<span class="media-wall-item"><span>QQQ:</span> <strong style="color:#c084fc;">$${qqqClose.toFixed(2)}</strong></span>`);
 
         // Join items and duplicate for continuous seamless marquee translation
         const divider = '<span style="color:rgba(255,255,255,0.2); margin:0 8px;">•</span>';
@@ -445,14 +455,15 @@ export const UI = {
     renderRegime(macro, isBullRegime, slotSummary) {
         const m = macro || (this.latestDashboardData && this.latestDashboardData.macro) || {};
         const lev = (slotSummary && slotSummary.leverage) || m.leverage || {};
-        const spyClose = Number(lev.spy_close || 760.79);
-        const spySma200 = Number(lev.spy_sma200 || 713.42);
+        const spyClose = Number(lev.spy_close);
+        const spySma200 = Number(lev.spy_sma200);
+        const hasSpy = Number.isFinite(spyClose) && spyClose > 0 && Number.isFinite(spySma200) && spySma200 > 0;
         const effectiveIsBull = (isBullRegime !== undefined && isBullRegime !== null)
             ? Boolean(isBullRegime)
-            : (spyClose >= spySma200);
+            : (hasSpy ? spyClose >= spySma200 : true);
 
-        const diffPct = spySma200 > 0 ? ((spyClose - spySma200) / spySma200 * 100) : 0;
-        const isDiffPos = diffPct >= 0;
+        const diffPct = hasSpy ? ((spyClose - spySma200) / spySma200 * 100) : null;
+        const isDiffPos = diffPct === null || diffPct >= 0;
 
         const tagEl = document.getElementById("regimeStatusTag");
         if (tagEl) {
@@ -468,15 +479,20 @@ export const UI = {
 
         const diffEl = document.getElementById("spySmaDiff");
         if (diffEl) {
-            diffEl.textContent = `${isDiffPos ? '+' : ''}${diffPct.toFixed(1)}% ${isDiffPos ? 'ABOVE' : 'BELOW'} SMA`;
-            diffEl.style.color = isDiffPos ? "#38bdf8" : "#f87171";
+            if (diffPct === null) {
+                diffEl.textContent = "SPY 데이터 없음";
+                diffEl.style.color = "#94a3b8";
+            } else {
+                diffEl.textContent = `${isDiffPos ? '+' : ''}${diffPct.toFixed(1)}% ${isDiffPos ? 'ABOVE' : 'BELOW'} SMA`;
+                diffEl.style.color = isDiffPos ? "#38bdf8" : "#f87171";
+            }
         }
 
         const spyPxEl = document.getElementById("spyCurrentPrice");
-        if (spyPxEl) spyPxEl.textContent = `$${spyClose.toFixed(2)}`;
+        if (spyPxEl) spyPxEl.textContent = hasSpy ? `$${spyClose.toFixed(2)}` : "—";
 
         const smaPxEl = document.getElementById("spySma200Price");
-        if (smaPxEl) smaPxEl.textContent = `$${spySma200.toFixed(2)}`;
+        if (smaPxEl) smaPxEl.textContent = hasSpy ? `$${spySma200.toFixed(2)}` : "—";
 
 
 
@@ -497,19 +513,9 @@ export const UI = {
                 sma: Number(h.sma200 || currentSma),
             }));
         } else {
-            // Synthetic smooth trajectory leading to current quotes
-            const N = 45;
-            const startSma = currentSma * 0.985;
-            const startSpy = isBull ? currentSma * 0.965 : currentSma * 1.025;
-            for (let i = 0; i < N; i++) {
-                const prog = i / (N - 1);
-                const s = startSma + (currentSma - startSma) * prog;
-                const wave = Math.sin(prog * Math.PI * 3.5) * (currentSma * 0.007);
-                const c = startSpy + (currentSpy - startSpy) * Math.pow(prog, 0.9) + wave;
-                points.push({ close: c, sma: s });
-            }
-            points[points.length - 1].close = currentSpy;
-            points[points.length - 1].sma = currentSma;
+            // No SPY history from the server: draw nothing rather than an invented trajectory.
+            svg.querySelectorAll("path").forEach(p => p.setAttribute("d", ""));
+            return;
         }
 
         if (!points.length) return;

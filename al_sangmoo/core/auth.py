@@ -2,9 +2,9 @@
 
 Auth is required when:
   - REQUIRE_AUTH is truthy, or
-  - AL_SANGMOO_API_KEY / API_KEY is set, or
+  - AL_SANGMOO_API_KEY / API_KEY is set (always enforced), or
   - KIS live (non-paper) credentials are configured (fail-closed),
-    unless REQUIRE_AUTH is explicitly false or the process is using a test DB.
+    unless REQUIRE_AUTH is explicitly false or the process runs under pytest.
 """
 from __future__ import annotations
 
@@ -21,11 +21,7 @@ def configured_api_key() -> str:
 
 
 def _running_isolated_test() -> bool:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return True
-    db = os.environ.get("AL_SANGMOO_DB_PATH", "").replace("\\", "/").lower()
-    base = db.rsplit("/", 1)[-1]
-    return "test_" in base or base.startswith("test") or "/tests/" in db
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 def _kis_live_trading_configured() -> bool:
@@ -44,10 +40,12 @@ def auth_is_required() -> bool:
         return False
     if explicit in ("1", "true", "yes", "on"):
         return True
-    if _running_isolated_test():
-        return False
+    # A configured key is always enforced; only the live-credential fail-closed default
+    # is relaxed for pytest runs (a DB file name must never switch auth off).
     if configured_api_key():
         return True
+    if _running_isolated_test():
+        return False
     return _kis_live_trading_configured()
 
 

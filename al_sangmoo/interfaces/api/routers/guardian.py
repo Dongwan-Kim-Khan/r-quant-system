@@ -3,7 +3,6 @@ FastAPI Router for Autonomous Portfolio Guardian Daemon.
 """
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from typing import Optional
 from al_sangmoo.core.auth import require_mutating_auth
 from al_sangmoo.domain.risk.portfolio_guardian import default_guardian
 

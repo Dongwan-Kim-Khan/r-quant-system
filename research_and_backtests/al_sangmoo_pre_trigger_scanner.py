@@ -129,7 +129,7 @@ def run_pre_trigger_scanner():
     triggers.sort(key=lambda x: x['score'], reverse=True)
     
     today_str = datetime.now().strftime("%Y-%m-%d")
-    out_path = os.path.join(r"D:\코딩\Playground\al_sangmoo_project", f"al_sangmoo_pre_triggers_{today_str}.md")
+    out_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f"al_sangmoo_pre_triggers_{today_str}.md")
     
     md_text = f"""# 🎯 알상무 사전 조건식 실시간 포착 주문서 ({today_str})
 

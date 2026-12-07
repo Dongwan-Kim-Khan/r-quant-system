@@ -5,7 +5,8 @@ US equities use America/New_York (EST/EDT). KRX uses Asia/Seoul (no DST).
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from functools import lru_cache
+from typing import FrozenSet, Optional
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -33,6 +34,96 @@ def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
     d = date(year, month, 1)
     offset = (weekday - d.weekday()) % 7
     return date(year, month, 1 + offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    """Last given weekday (Monday=0) of a month."""
+    first_next = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    d = first_next - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _easter_sunday(year: int) -> date:
+    """Gregorian Easter Sunday (anonymous Meeus/Jones/Butcher algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def _observed(d: date) -> date:
+    """NYSE observance: a Saturday holiday closes Friday, a Sunday holiday closes Monday."""
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+# Unscheduled full-day NYSE closures (e.g. national days of mourning). Add new ones here.
+US_SPECIAL_CLOSURES: FrozenSet[date] = frozenset({
+    date(2018, 12, 5),   # President George H.W. Bush
+    date(2025, 1, 9),    # President Jimmy Carter
+})
+
+
+@lru_cache(maxsize=64)
+def us_market_holidays(year: int) -> FrozenSet[date]:
+    """Full-day NYSE/Nasdaq closures for a year (scheduled rules + special closures)."""
+    days = set()
+    new_year = date(year, 1, 1)
+    # A Saturday New Year's Day is not observed on Dec 31 (NYSE Rule 7.2).
+    if new_year.weekday() == 6:
+        days.add(new_year + timedelta(days=1))
+    elif new_year.weekday() < 5:
+        days.add(new_year)
+    days.add(_nth_weekday(year, 1, 0, 3))                # Martin Luther King Jr. Day
+    days.add(_nth_weekday(year, 2, 0, 3))                # Washington's Birthday
+    days.add(_easter_sunday(year) - timedelta(days=2))   # Good Friday
+    days.add(_last_weekday(year, 5, 0))                  # Memorial Day
+    if year >= 2022:
+        days.add(_observed(date(year, 6, 19)))           # Juneteenth
+    days.add(_observed(date(year, 7, 4)))                # Independence Day
+    days.add(_nth_weekday(year, 9, 0, 1))                # Labor Day
+    days.add(_nth_weekday(year, 11, 3, 4))               # Thanksgiving
+    days.add(_observed(date(year, 12, 25)))              # Christmas
+    days.update(d for d in US_SPECIAL_CLOSURES if d.year == year)
+    return frozenset(days)
+
+
+def is_us_market_holiday(d: date) -> bool:
+    return d in us_market_holidays(d.year)
+
+
+def is_us_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and not is_us_market_holiday(d)
+
+
+def latest_us_trading_day(d: date) -> date:
+    """Most recent US trading day on or before d."""
+    while not is_us_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def previous_us_trading_day(d: date) -> date:
+    """Most recent US trading day strictly before d."""
+    return latest_us_trading_day(d - timedelta(days=1))
+
+
+def previous_trading_day_for_ticker(ticker_sym: str, d: date) -> date:
+    """Prior session day for the ticker's exchange (KRX: weekdays only; US: NYSE calendar)."""
+    sym = str(ticker_sym or "").upper()
+    if sym.endswith(".KS") or sym.endswith(".KQ"):
+        return _previous_weekday(d - timedelta(days=1))
+    return previous_us_trading_day(d)
 
 
 def _us_eastern_offset(utc_dt: datetime) -> timedelta:
@@ -86,13 +177,13 @@ def _previous_weekday(d: date) -> date:
 
 
 def us_equity_session_date(now: Optional[datetime] = None) -> str:
-    """Active US cash-session date. Before 09:30 America/New_York, use the prior weekday."""
+    """Active US cash-session date. Before 09:30 America/New_York (or on a holiday), use the prior trading day."""
     now_ny = now_us_eastern(now)
     if (now_ny.hour < 9) or (now_ny.hour == 9 and now_ny.minute < 30):
         d = (now_ny - timedelta(days=1)).date()
     else:
         d = now_ny.date()
-    return _previous_weekday(d).strftime("%Y-%m-%d")
+    return latest_us_trading_day(d).strftime("%Y-%m-%d")
 
 
 def kr_equity_session_date(now: Optional[datetime] = None) -> str:
@@ -126,7 +217,7 @@ def is_us_half_day(dt: Optional[date | datetime] = None) -> bool:
     else:
         d = dt
 
-    if d.weekday() >= 5:
+    if not is_us_trading_day(d):
         return False
 
     year = d.year
@@ -155,9 +246,20 @@ def get_us_market_close_minute(now: Optional[datetime] = None) -> int:
     return (13 * 60) if is_us_half_day(now_ny.date()) else (16 * 60)
 
 
+def latest_completed_us_session(now: Optional[datetime] = None, settle_minutes: int = 15) -> date:
+    """Most recent US session whose daily bar is final (close + settle_minutes has passed)."""
+    now_ny = now_us_eastern(now)
+    today = now_ny.date()
+    if is_us_trading_day(today):
+        minute = now_ny.hour * 60 + now_ny.minute
+        if minute >= get_us_market_close_minute(now_ny) + settle_minutes:
+            return today
+    return previous_us_trading_day(today)
+
+
 def is_us_regular_hours(now: Optional[datetime] = None) -> bool:
     now_ny = now_us_eastern(now)
-    if now_ny.weekday() >= 5:
+    if not is_us_trading_day(now_ny.date()):
         return False
     secs = (now_ny.hour * 60 + now_ny.minute) * 60 + now_ny.second
     close_secs = get_us_market_close_minute(now_ny) * 60
@@ -176,7 +278,7 @@ def is_us_eod_window(now: Optional[datetime] = None, window_minutes: int = 10) -
       EST (winter): 05:50 ~ 06:00 KST
     """
     now_ny = now_us_eastern(now)
-    if now_ny.weekday() >= 5:
+    if not is_us_trading_day(now_ny.date()):
         return False
     secs = (now_ny.hour * 60 + now_ny.minute) * 60 + now_ny.second
     close_secs = get_us_market_close_minute(now_ny) * 60

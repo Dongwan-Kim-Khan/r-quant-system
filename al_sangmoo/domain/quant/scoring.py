@@ -4,7 +4,6 @@ Single Source of Truth (SSOT) for Bull Score, Sniper Score, Bear Score, and Tier
 """
 from dataclasses import dataclass
 from typing import Dict, Any, List, Tuple, Optional, Set, Literal, Sequence
-import pandas as pd
 import numpy as np
 
 from al_sangmoo.core.constants import (

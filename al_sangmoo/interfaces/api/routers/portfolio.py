@@ -26,7 +26,8 @@ from al_sangmoo.domain.risk.cash_proxy import is_proxy_ticker
 from al_sangmoo.domain.risk.exchange_router import resolve_order_exchange
 from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail, ORDER_MUTEX
 from al_sangmoo.domain.reconciliation import check_sync
-from al_sangmoo.infrastructure.idempotent_order import is_broker_order_ack
+from al_sangmoo.infrastructure.idempotent_order import is_broker_order_ack, make_client_order_id
+from al_sangmoo.domain.risk.manual_order_intent import claim_manual_order, settle_manual_order
 
 logger = logging.getLogger(__name__)
 
@@ -90,30 +91,19 @@ class SellOrder(BaseModel):
 
 @router.get("")
 def get_portfolio(reconcile: bool = False):
-    """Returns active portfolio holdings and total account equity directly from SQLite SSOT (CQRS Pure Read)."""
-    if not reconcile:
-        return get_live_portfolio()
+    """
+    Returns active portfolio holdings and total account equity directly from SQLite SSOT (CQRS Pure Read).
 
-    if not default_kis_broker.is_configured():
-        port = get_live_portfolio()
-        port["reconcile"] = {"status": "skipped", "message": "브로커 미설정"}
-        return port
-
-    rec_status = "success"
-    rec_msg = "대조 완료"
-    try:
-        report = check_sync(auto_calibrate=True)
-        if isinstance(report, dict) and report.get("status") != "success":
-            rec_status = "error"
-            rec_msg = report.get("message", "대조 실패")
-            logger.warning("Reconciliation during get_portfolio reported error: %s", rec_msg)
-    except Exception as e:
-        logger.exception("Reconciliation during get_portfolio raised exception: %s", e)
-        rec_status = "error"
-        rec_msg = "대조 중 오류"
-
+    `reconcile` is accepted for backward compatibility but never mutates the ledger here:
+    broker reconciliation writes to SQLite, so it must go through the authenticated,
+    ORDER_MUTEX-serialized POST /api/portfolio/sync.
+    """
     port = get_live_portfolio()
-    port["reconcile"] = {"status": rec_status, "message": rec_msg}
+    if reconcile:
+        port["reconcile"] = {
+            "status": "skipped",
+            "message": "GET 요청은 원장을 대조·수정하지 않습니다. POST /api/portfolio/sync를 사용하세요.",
+        }
     return port
 
 @router.post("/sync", dependencies=[Depends(require_mutating_auth)])
@@ -123,6 +113,14 @@ async def sync_portfolio_with_broker(auto_calibrate: bool = True):
     Calibrates exact fill prices (pchs_avg_pric), quantities, and splits.
     Guaranteed atomic via ORDER_MUTEX and non-blocking via asyncio.to_thread.
     """
+    if not default_kis_broker.is_configured():
+        p_data = await asyncio.to_thread(get_live_portfolio)
+        return {
+            "status": "skipped",
+            "report": {"status": "skipped", "message": "브로커 미설정"},
+            "portfolio": p_data,
+        }
+
     async with ORDER_MUTEX:
         audit_report = await asyncio.to_thread(check_sync, auto_calibrate=auto_calibrate)
         p_data = await asyncio.to_thread(get_live_portfolio)
@@ -157,6 +155,9 @@ async def buy_stock(order: BuyOrder):
         ticker_clean = order.ticker.strip().upper()
         qty = float(order.quantity if order.quantity is not None else (order.qty or 1.0))
         price = float(order.buy_price)
+        if default_kis_broker.is_configured() and qty != int(qty):
+            # KIS trades whole shares: never send int(qty) while the ledger records qty.
+            raise HTTPException(status_code=400, detail="증권사 주문은 정수 주식 수량만 허용됩니다.")
         if (
             not is_proxy_ticker(ticker_clean)
             and exit_cooldown.is_in_cooldown(ticker_clean)
@@ -202,16 +203,33 @@ async def buy_stock(order: BuyOrder):
             target_exchange = resolve_order_exchange(ticker_clean)
 
         if default_kis_broker.is_configured():
-            # Submit order to KIS
-            broker_res = await asyncio.to_thread(
-                default_kis_broker.place_order,
-                ticker=ticker_clean,
-                side="BUY",
-                qty=int(qty) if qty >= 1 else 1,
-                price=price,
-                order_type="00",
-                exchange=target_exchange
+            # Submit order to KIS (durable intent first, like Guardian/Autopilot)
+            client_order_id = make_client_order_id()
+            broker_held = sum(
+                float(h.get("quantity") or 0.0)
+                for h in (balance_info.get("holdings") or [])
+                if str(h.get("ticker", "")).upper() == ticker_clean
             )
+            if not claim_manual_order(
+                ticker_clean, "BUY", int(qty), price, target_exchange,
+                client_order_id, baseline_quantity=broker_held,
+            ):
+                raise HTTPException(status_code=409, detail=f"{ticker_clean} 매수 주문이 이미 체결 대기 중입니다.")
+            try:
+                broker_res = await asyncio.to_thread(
+                    default_kis_broker.place_order,
+                    ticker=ticker_clean,
+                    side="BUY",
+                    qty=int(qty),
+                    price=price,
+                    order_type="00",
+                    exchange=target_exchange,
+                    client_order_id=client_order_id,
+                )
+            except Exception as exc:
+                settle_manual_order(ticker_clean, "BUY", int(qty), price, client_order_id, exc=exc)
+                raise
+            settle_manual_order(ticker_clean, "BUY", int(qty), price, client_order_id, broker_res=broker_res)
             if not is_broker_order_ack(broker_res.get("status")):
                 reason = broker_res.get("reason", "증권사 주문 전송 실패")
                 raise HTTPException(status_code=400, detail=f"증권사 주문 거부: {reason}")
@@ -300,6 +318,7 @@ async def sell_stock(position_id: int, order: SellOrder):
                 target_exchange = resolve_order_exchange(ticker_clean)
 
         if default_kis_broker.is_configured():
+            broker_held_qty = float(local_qty)
             # Check live broker balance to clamp quantity against actual held shares
             try:
                 bal = await asyncio.to_thread(default_kis_broker.get_overseas_balance)
@@ -309,6 +328,7 @@ async def sell_stock(position_id: int, order: SellOrder):
                         None
                     )
                     b_qty = int(b_holding.get("quantity", 0)) if b_holding else 0
+                    broker_held_qty = float(b_qty)
                     if b_qty <= 0:
                         # Already closed on broker outside this system (e.g. MTS). Synchronize local state.
                         await asyncio.to_thread(
@@ -322,7 +342,7 @@ async def sell_stock(position_id: int, order: SellOrder):
                         await hub.broadcast("portfolio_update", p_data)
                         return {
                             "status": "success",
-                            "message": f"증권사 실계좌에서 이미 매도 완료된 종목입니다. 로컬 장부를 체결 완료로 동기화했습니다.",
+                            "message": "증권사 실계좌에서 이미 매도 완료된 종목입니다. 로컬 장부를 체결 완료로 동기화했습니다.",
                             "broker_message": "Position already 0 on broker"
                         }
                     if b_qty < qty:
@@ -333,15 +353,27 @@ async def sell_stock(position_id: int, order: SellOrder):
             except Exception as e:
                 logger.warning(f"[Sell Check] Failed to query broker balance prior to sell: {e}")
 
-            broker_res = await asyncio.to_thread(
-                default_kis_broker.place_order,
-                ticker=ticker_clean,
-                side="SELL",
-                qty=qty,
-                price=price,
-                order_type="00",
-                exchange=target_exchange
-            )
+            client_order_id = make_client_order_id()
+            if not claim_manual_order(
+                ticker_clean, "SELL", qty, price, target_exchange,
+                client_order_id, baseline_quantity=broker_held_qty,
+            ):
+                raise HTTPException(status_code=409, detail=f"{ticker_clean} 매도 주문이 이미 체결 대기 중입니다.")
+            try:
+                broker_res = await asyncio.to_thread(
+                    default_kis_broker.place_order,
+                    ticker=ticker_clean,
+                    side="SELL",
+                    qty=qty,
+                    price=price,
+                    order_type="00",
+                    exchange=target_exchange,
+                    client_order_id=client_order_id,
+                )
+            except Exception as exc:
+                settle_manual_order(ticker_clean, "SELL", qty, price, client_order_id, exc=exc)
+                raise
+            settle_manual_order(ticker_clean, "SELL", qty, price, client_order_id, broker_res=broker_res)
             if not is_broker_order_ack(broker_res.get("status")):
                 reason = broker_res.get("reason", "증권사 매도 주문 전송 실패")
                 raise HTTPException(status_code=400, detail=f"증권사 매도 거부: {reason}")
@@ -459,10 +491,18 @@ async def buy_top_pick():
 
 @router.post("/reset", dependencies=[Depends(require_mutating_auth)])
 async def reset_portfolio():
-    """Resets simulated portfolio holdings."""
-    reset_all_holdings()
-    exit_cooldown.clear()
-    p_data = get_live_portfolio()
+    """Resets simulated portfolio holdings (simulation mode only)."""
+    if default_kis_broker.is_configured():
+        # With a linked KIS account the ledger mirrors real/paper positions: wiping it would
+        # drop Guardian stop-loss coverage and entry/trailing state until reconciliation.
+        raise HTTPException(
+            status_code=409,
+            detail="증권사 계좌가 연결된 상태에서는 원장 초기화를 할 수 없습니다. 원장 대조(SYNC)를 사용하세요.",
+        )
+    async with ORDER_MUTEX:
+        await asyncio.to_thread(reset_all_holdings)
+        exit_cooldown.clear()
+    p_data = await asyncio.to_thread(get_live_portfolio)
     await hub.broadcast("portfolio_update", p_data)
     return {"status": "success", "message": "포트폴리오 계좌가 성공적으로 초기화(비우기)되었습니다."}
 

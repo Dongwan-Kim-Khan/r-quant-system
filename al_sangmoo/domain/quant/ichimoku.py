@@ -2,9 +2,11 @@
 Pure Quantitative Ichimoku, Kijun-sen, Volume Dry-Up (VDU), and Series Payload Engine.
 Single Source of Truth (SSOT) for all mathematical indicator rolling calculations.
 """
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple
 import pandas as pd
 import numpy as np
+
+from al_sangmoo.core.frames import flatten_price_columns
 
 
 def calculate_ichimoku_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -17,13 +19,8 @@ def calculate_ichimoku_indicators(df: pd.DataFrame) -> pd.DataFrame:
     - SMA20, SMA50, SMA60, SMA200
     - Vol_SMA20, Vol_Ratio (safe division against 0/NaN)
     """
-    df = df.copy()
-    if isinstance(df.columns, pd.MultiIndex):
-        if 'Close' in df.columns.get_level_values(0):
-            df.columns = df.columns.get_level_values(0)
-        elif 'Close' in df.columns.get_level_values(1):
-            df.columns = df.columns.get_level_values(1)
-    
+    df = flatten_price_columns(df.copy())
+
     # 1. 9-period Tenkan-sen (Conversion Line)
     high_9 = df['High'].rolling(window=9, min_periods=5).max()
     low_9 = df['Low'].rolling(window=9, min_periods=5).min()

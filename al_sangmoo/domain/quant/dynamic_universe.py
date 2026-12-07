@@ -8,13 +8,10 @@ Top-Down 3-Stage Dynamic Universe Selection Pipeline:
 """
 
 import os
-import sys
 import json
-import time
 import logging
 from datetime import datetime
-from typing import Dict, Any, List, Optional, Tuple
-import pandas as pd
+from typing import Dict, Any, List
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
@@ -101,8 +98,7 @@ def evaluate_sector_momentum() -> List[Dict[str, Any]]:
     Returns a sorted list of sector dictionaries from Rank 1 (highest momentum) to Rank 11.
     """
     etf_tickers = list(SECTOR_ETF_MAP.values())
-    sector_names = list(SECTOR_ETF_MAP.keys())
-    
+
     sector_results = []
     
     try:

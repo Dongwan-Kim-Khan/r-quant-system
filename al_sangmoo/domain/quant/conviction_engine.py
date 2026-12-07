@@ -44,10 +44,9 @@ def calculate_composite_conviction_score(
     weekly_mult = 1.0 if is_weekly_bull else 0.60
     tech_component = min(100.0, bull_score) * weekly_mult
 
-    rs_input = float(composite_rs) if composite_rs is not None else float(rs_3m)
-    # Map RS (-20% .. +40%) → 0..100 when values look like percentages;
-    # if already a raw ratio near 0, scale the same way.
-    rs_pct = rs_input * 100.0 if abs(rs_input) <= 1.5 else rs_input
+    # Units are fixed, never guessed from magnitude: composite_rs is a return fraction
+    # (0.15 = +15%), rs_3m is already a percent (15.0 = +15%). Map -20%..+40% to 0..100.
+    rs_pct = float(composite_rs) * 100.0 if composite_rs is not None else float(rs_3m)
     rs_normalized = min(100.0, max(0.0, (rs_pct + 20.0) * (100.0 / 60.0)))
     rs_component = rs_normalized
 
@@ -146,8 +145,9 @@ def rank_and_select_top_picks(
         if qqq_composite_rs is not None and composite_rs is not None:
             dual_mom_ok = beats_benchmark_composite_rs(composite_rs, float(qqq_composite_rs))
         elif qqq_composite_rs is not None and c.get("rs_3m") is not None:
-            # Fallback: compare 3M RS when full composite unavailable
-            dual_mom_ok = float(rs_3m) > float(qqq_composite_rs)
+            # Fallback: compare 3M RS when full composite unavailable (rs_3m is a percent,
+            # the benchmark composite RS is a fraction).
+            dual_mom_ok = float(rs_3m) / 100.0 > float(qqq_composite_rs)
 
         if not dual_mom_ok:
             continue

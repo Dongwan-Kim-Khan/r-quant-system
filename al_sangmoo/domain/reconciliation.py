@@ -26,6 +26,7 @@ from al_sangmoo.infrastructure.persistence import (
 )
 from al_sangmoo.domain.risk import exit_cooldown
 from al_sangmoo.domain.risk.cash_proxy import (
+    default_cash_proxy_sleeve,
     holdings_mark_usd,
     is_proxy_ticker,
     reconcile_overseas_nav,
@@ -286,7 +287,10 @@ def _persist_broker_account_snapshot(broker_balance: Dict[str, Any]) -> None:
         return
     if rec.get("sane"):
         persist_source = rec.get("source") or "KIS"
-    elif rec.get("source") == "HOLDINGS" and marked > 0:
+    elif rec.get("source") == "HOLDINGS" and (
+        marked > 0
+        or (cash_val > 0 and broker_balance.get("snapshot_complete") is True)
+    ):
         persist_source = "HOLDINGS"
     else:
         return
@@ -1100,9 +1104,24 @@ def _check_sync_unlocked(auto_calibrate: bool = True) -> Dict[str, Any]:
                 or holdings_confirmed_complete
             )
             if item["kind"] == "PROXY":
+                is_free_cash_sell = (
+                    side == "SELL"
+                    and str(intent.get("owner") or "").upper()
+                    == "AUTOPILOT_FREE_CASH"
+                )
                 if should_clear:
+                    if is_free_cash_sell and (
+                        state_name == "FILLED" or applied_quantity > 0
+                    ):
+                        default_cash_proxy_sleeve.acquire_authority(
+                            "AUTOPILOT_ENTRY"
+                        )
                     clear_proxy_order_intent(ticker, connection=conn)
                 else:
+                    if is_free_cash_sell:
+                        default_cash_proxy_sleeve.acquire_authority(
+                            "AUTOPILOT_ENTRY"
+                        )
                     update_proxy_order_intent_state(
                         ticker=ticker,
                         status=state_name,

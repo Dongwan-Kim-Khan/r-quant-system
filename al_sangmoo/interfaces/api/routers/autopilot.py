@@ -3,7 +3,7 @@ AL-SANGMOO QUANT TERMINAL: AUTOPILOT APIRouter
 REST endpoints for inspecting and controlling the 100% Full-Auto Pilot Quant Trader.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from al_sangmoo.core.auth import require_mutating_auth
 from al_sangmoo.domain.risk.autopilot_trader import default_autopilot
@@ -23,8 +23,8 @@ async def get_autopilot_status():
 
 @router.post("/toggle", dependencies=[Depends(require_mutating_auth)])
 async def toggle_autopilot(req: AutoPilotToggleRequest):
-    """Enables or pauses the full-auto buying engine."""
-    default_autopilot.set_enabled(req.enabled)
+    """Enables or pauses the full-auto buying engine (remembered across server restarts)."""
+    default_autopilot.set_enabled_by_operator(req.enabled)
     return {
         "status": "success",
         "is_enabled": default_autopilot.is_enabled,

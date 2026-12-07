@@ -423,5 +423,179 @@ class TestC2BackwardCompatibility(unittest.TestCase):
             self.assertEqual(args_new[4], 93.0, "New position must receive C-2 stop price")
 
 
+    def test_sold_holdings_not_counted_in_guardrail(self):
+        """SOLD/CLOSED holdings in active_holdings list must not inflate satellite count or existing exposure."""
+        from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail, resolve_guardrail_max_allocation_pct
+        holdings = [
+            {"ticker": "AMD", "status": "SOLD", "current_value": 0.0, "total_cost": 2000.0},
+            {"ticker": "DELL", "status": "HOLDING", "current_value": 2000.0, "total_cost": 2000.0},
+        ]
+        # Distinct active satellite count is 1 (DELL), so new ticker CRWD gets Slot 2 (0.38)
+        rank_pct = resolve_guardrail_max_allocation_pct("CRWD", active_holdings=holdings, is_bull=True)
+        self.assertEqual(rank_pct, 0.38)
+
+        # Re-buying AMD must not sum the stale total_cost of the sold position
+        res_amd = validate_pre_trade_guardrail(
+            ticker="AMD",
+            price=100.0,
+            quantity=10.0,
+            total_equity=10000.0,
+            active_holdings=holdings,
+            slot_rank=1,
+            is_bull=True,
+        )
+        self.assertTrue(res_amd["allowed"])
+
+    @patch("al_sangmoo.domain.risk.autopilot_trader.is_us_regular_hours", return_value=True)
+    def test_zero_shares_truncation_skips_unparking(self, mock_hours):
+        """When a high-priced stock exceeds slot budget (shares clamp to 0), skip buy without liquidating Cash Proxy."""
+        from al_sangmoo.domain.risk.autopilot_trader import default_autopilot
+        pick = {
+            "ticker": "BKNG",
+            "name": "Booking Holdings",
+            "price": 3500.0,
+            "sizing": {"shares": 1, "slot_rank": 3, "regime": "BULL"},
+        }
+        holdings = [
+            {"ticker": "QQQ", "quantity": 10.0, "current_price": 500.0},
+            {"ticker": "DELL", "quantity": 10.0, "current_price": 100.0},
+            {"ticker": "CRWD", "quantity": 10.0, "current_price": 200.0},
+        ]
+        import asyncio
+        from al_sangmoo.infrastructure.brokers.kis_broker import default_kis_broker
+        with patch.object(default_kis_broker, "get_live_price", return_value=3500.0), \
+             patch("al_sangmoo.domain.risk.autopilot_trader.get_live_portfolio", return_value={"total_equity_usd": 7200.0, "free_cash_usd": 400.0}), \
+             patch.object(default_autopilot, "_free_proxy_cash_for_entry") as mock_free_proxy:
+            res = asyncio.run(default_autopilot._execute_satellite_entry(
+                pick=pick,
+                slot_rank=3,
+                holdings=holdings,
+                now_str="2026-10-13 22:30:00",
+            ))
+            self.assertEqual(res.get("status"), "skipped")
+            self.assertEqual(res.get("reason"), "ZERO_SHARES")
+            mock_free_proxy.assert_not_called()
+
+    def test_none_current_value_does_not_crash_guardrail(self):
+        """Holding with current_value=None must safely fall back to total_cost without raising TypeError."""
+        from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail
+        holdings = [
+            {"ticker": "NVDA", "current_value": None, "total_cost": 2000.0, "status": "HOLDING"},
+        ]
+        res = validate_pre_trade_guardrail(
+            ticker="NVDA",
+            price=100.0,
+            quantity=10.0,
+            total_equity=10000.0,
+            active_holdings=holdings,
+            slot_rank=1,
+            is_bull=True,
+        )
+        self.assertTrue(res["allowed"])
+
+    def test_zero_or_negative_equity_rejected(self):
+        """total_equity <= 0 must be rejected by pre-trade guardrail."""
+        from al_sangmoo.domain.risk.order_guardrail import validate_pre_trade_guardrail
+        res_zero = validate_pre_trade_guardrail("AAPL", 150.0, 10.0, 0.0, [])
+        self.assertFalse(res_zero["allowed"])
+        self.assertIn("총자산이 0 이하", res_zero["reason"])
+
+        res_neg = validate_pre_trade_guardrail("AAPL", 150.0, 10.0, -500.0, [])
+        self.assertFalse(res_neg["allowed"])
+        self.assertIn("총자산이 0 이하", res_neg["reason"])
+
+    def test_zero_quantity_holding_excluded_from_slot_ranking(self):
+        """A holding with quantity=0.0 must not consume a satellite slot."""
+        from al_sangmoo.domain.risk.order_guardrail import resolve_guardrail_max_allocation_pct
+        holdings = [
+            {"ticker": "DELL", "quantity": 4.0, "status": "HOLDING"},
+            {"ticker": "INTC", "quantity": 0.0, "status": "HOLDING"},  # Zero-share ghost lot
+        ]
+        # Active satellite count should be 1 (DELL), so new candidate takes Slot 2 (0.38)
+        pct = resolve_guardrail_max_allocation_pct("CRWD", active_holdings=holdings, is_bull=True)
+        self.assertEqual(pct, 0.38)
+
+    def test_cash_proxy_excludes_sold_and_zero_quantity_holdings(self):
+        """cash_proxy functions must exclude sold lots and zero-quantity lots."""
+        from al_sangmoo.domain.risk.cash_proxy import (
+            satellite_holdings,
+            proxy_holdings,
+            holdings_mark_usd,
+            _holding_qty,
+            idle_nav_usd,
+        )
+        mixed_holdings = [
+            {"ticker": "DELL", "quantity": 4.0, "current_price": 500.0, "status": "HOLDING"},
+            {"ticker": "CRWD", "quantity": 10.0, "current_price": 200.0, "status": "HOLDING"},
+            {"ticker": "AMD", "quantity": 0.0, "current_price": 500.0, "status": "SOLD"},
+            {"ticker": "QQQ", "quantity": 1.0, "current_price": 700.0, "status": "HOLDING"},
+            {"ticker": "QLD", "quantity": 0.0, "current_price": 100.0, "status": "SOLD"},
+        ]
+        sats = satellite_holdings(mixed_holdings)
+        self.assertEqual(len(sats), 2)
+        self.assertEqual([h["ticker"] for h in sats], ["DELL", "CRWD"])
+
+        proxies = proxy_holdings(mixed_holdings)
+        self.assertEqual(len(proxies), 1)
+        self.assertEqual(proxies[0]["ticker"], "QQQ")
+
+        self.assertEqual(_holding_qty(mixed_holdings, "AMD"), 0.0)
+        self.assertEqual(_holding_qty(mixed_holdings, "QLD"), 0.0)
+        self.assertEqual(_holding_qty(mixed_holdings, "QQQ"), 1.0)
+
+        # idle_nav with 2 satellites in bull regime (3 slots) should NOT report 0.0 (slots not full)
+        idle = idle_nav_usd(total_equity_usd=10000.0, holdings=mixed_holdings, is_bull=True)
+        self.assertGreater(idle, 0.0)
+
+    def test_extract_holding_val_fallback_to_qty_times_price(self):
+        """Holding with no current_value or total_cost must calculate value from quantity * price."""
+        from al_sangmoo.domain.risk.order_guardrail import _extract_holding_val, validate_pre_trade_guardrail
+        h = {"ticker": "NVDA", "quantity": 10.0, "current_price": 100.0, "status": "HOLDING"}
+        val = _extract_holding_val(h)
+        self.assertEqual(val, 1000.0)
+
+        # Pre-trade guardrail must incorporate this existing $1,000 value
+        # Bull Slot 1 cap is 39% of $10,000 = $3,900.
+        # Requesting another $3,000 order -> total $4,000 > $3,900 cap -> REJECTED
+        res = validate_pre_trade_guardrail(
+            ticker="NVDA",
+            price=100.0,
+            quantity=30.0,  # $3,000
+            total_equity=10000.0,
+            active_holdings=[h],
+            slot_rank=1,
+            is_bull=True,
+        )
+        self.assertFalse(res["allowed"])
+        self.assertIn("초과", res["reason"])
+
+    def test_baseline_quantity_and_held_set_exclude_sold_lots(self):
+        """Autopilot held set and baseline_quantity calculations must ignore sold/closed lots."""
+        from al_sangmoo.domain.risk.cash_proxy import _holding_qty
+        mixed = [
+            {"ticker": "QQQ", "quantity": 5.0, "status": "HOLDING"},
+            {"ticker": "QQQ", "quantity": 10.0, "status": "SOLD"},
+            {"ticker": "AMD", "quantity": 4.0, "status": "SOLD"},
+            {"ticker": "DELL", "quantity": 4.0, "status": "HOLDING"},
+            {"ticker": "CRWD", "quantity": 0.0, "status": "HOLDING"},
+        ]
+        self.assertEqual(_holding_qty(mixed, "QQQ"), 5.0)
+        self.assertEqual(_holding_qty(mixed, "AMD"), 0.0)
+
+        # Test held set construction
+        held = {
+            str(h.get("ticker", "")).upper()
+            for h in mixed
+            if str(h.get("status", "HOLDING")).upper() not in ("SOLD", "CLOSED")
+            and (h.get("quantity") is None or float(h.get("quantity") or 0.0) > 0.0)
+        }
+        self.assertEqual(held, {"QQQ", "DELL"})
+        self.assertNotIn("AMD", held)
+        self.assertNotIn("CRWD", held)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
