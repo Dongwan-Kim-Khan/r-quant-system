@@ -7,7 +7,6 @@
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-orange.svg)
 ![WebSocket](https://img.shields.io/badge/WebSocket-Real--Time-red.svg)
 ![KIS OpenAPI](https://img.shields.io/badge/Broker-KIS%20OpenAPI-darkblue.svg)
-![CI/CD](https://img.shields.io/badge/GitHub%20Actions-Daily%20Tracker-lightgrey.svg)
 
 미국 주식 시장을 대상으로 설계된 실전형 알고리즘 스윙 트레이딩 및 위험 관리 시스템입니다. 17년 경력의 전직 프랍 트레이더 알상무(Alex Oh)가 유튜브에서 공유한 실전 매매 철학(일목균형표, 3개월 상대강도, 거시 위험 지표, 분할 매수 및 칼손절 원칙)을 코드로 구현하여, 인간의 감정과 뇌동매매를 배제하고 기계적으로 포트폴리오를 운용하도록 구축되었습니다.
 
@@ -54,12 +53,12 @@
 
 ```
 [Phase 1: 기원 및 지식 증류]   -->  [Phase 2: 포워드 트래커]   -->  [Phase 3: 퀀트 SSOT 엔진]   -->  [Phase 4: 웹 터미널 구축]   -->  [Phase 5: 검증 및 하드닝]
-50회차 유튜브 음성 전사 NLP       GitHub Actions 자동화 봇        도메인 퀀트/리스크 가드레일        FastAPI + WebSocket 웹터미널      SEC N-PORT 헤지펀드 지분 추적
-투자 원칙 역설계 (archive/)      수익률 자가검증 (trade_history)   주문 동시성 락 (ORDER_MUTEX)     한국투자증권(KIS) 실계좌 연동     무편향 PIT 백테스터, 50여 개 E2E
+50회차 유튜브 음성 전사 NLP       일일 스캔 및 추천 기록          도메인 퀀트/리스크 가드레일        FastAPI + WebSocket 웹터미널      SEC N-PORT 헤지펀드 지분 추적
+투자 원칙 역설계 (archive/)      수익률 자가검증 (SQLite trades)   주문 동시성 락 (ORDER_MUTEX)     한국투자증권(KIS) 실계좌 연동     무편향 PIT 백테스터, 50여 개 E2E
 ```
 
 1. **Phase 1 (기원 및 지식 증류)**: 유튜브 50회차 라이브 방송 자막(VTT)을 수집하여 일목균형표(구름대/호전), 3개월 RS 모멘텀, 거시 위험 지표를 수식화하고 원천 자료를 `archive/`에 보존.
-2. **Phase 2 (포워드 트래커)**: 매일 미국 장 마감 후 시장을 자동 스캔하고, 추천 종목의 사후 수익률을 누적 기록(`trade_history.csv`)하여 모델 유효성을 자가 검증.
+2. **Phase 2 (포워드 트래커)**: 매일 미국 장 마감 후 시장을 자동 스캔하고, 추천 종목의 사후 수익률을 실제 청산 규칙대로 누적 기록(SQLite `trades` 테이블)하여 모델 유효성을 자가 검증. 처음에는 GitHub Actions 예약 작업이었고, 지금은 서버가 미국 장 마감 뒤 직접 기록한다.
 3. **Phase 3 (퀀트 SSOT 엔진)**: 거시 지표, 종목 채점, 포지션 배분 모듈을 분리하고, 다중 주문 충돌을 방지하는 `ORDER_MUTEX`와 SQLite WAL DB를 구축.
 4. **Phase 4 (웹 터미널 구축)**: FastAPI 비동기 백엔드와 실시간 WebSocket 허브, 한국투자증권(KIS) OpenAPI 연동 및 블룸버그 스타일 웹 트레이딩 대시보드(`frontend/`) 개발.
 5. **Phase 5 (검증 및 하드닝)**: SEC Form N-PORT 기관 지분 공시 추적, 미래참조 편향 없는 PIT 백테스터, 보안·동시성·멱등성을 점검하는 50여 개 자동화 테스트 구축.
@@ -117,7 +116,7 @@ flowchart TD
     subgraph ClientLayer["프레젠테이션 계층"]
         UI["웹 트레이딩 터미널 (frontend/)"]
         CLI["원클릭 배치 런처 (run_terminal.bat)"]
-        GHA["GitHub Actions CI/CD (al_sangmoo_daily_bot.py)"]
+        Bot["Daily Briefing Bot (al_sangmoo_daily_bot.py)"]
     end
 
     subgraph APILayer["FastAPI 게이트웨이 (server.py)"]
@@ -150,7 +149,7 @@ flowchart TD
 
     UI <-->|HTTP / WebSocket| APILayer
     CLI --> APILayer
-    GHA --> QuantLayer
+    Bot --> QuantLayer
 
     APILayer --> QuantLayer
     QuantLayer --> RiskLayer
@@ -174,10 +173,10 @@ r-quant-system/
 |-- tests/                      # 핵심 기능 단위 테스트
 |-- tools_and_tests/            # 50여 개 보안, 동시성, 멱등성, 퀀트 E2E 테스트 스위트
 |-- data/                       # 차트 캐시 및 SQLite 데이터베이스
-|-- daily_reports/              # 일일 퀀트 스캔 마크다운 리포트 아카이브
+|-- daily_reports/              # 일일 브리핑 HTML 아카이브
 |-- archive/                    # 과거 연구 유산 (유튜브 50회차 자막 VTT 및 NLP 마크다운 문서)
 |-- server.py                   # FastAPI 메인 백엔드 서버 진입점 (포트 8000)
-|-- al_sangmoo_daily_bot.py     # 매일 자동 스캔 및 포워드 트래커 봇
+|-- al_sangmoo_daily_bot.py     # 일일 브리핑 봇 (수동 실행, daily_reports/ 생성)
 |-- run_terminal.bat            # 윈도우 원클릭 표준 터미널 실행 스크립트
 |-- 알상무_퀀트_터미널_실행.bat    # 한국어 콘솔 런처 (포트 자동 점유 해제 및 브라우저 기동)
 |-- README.md                   # 메인 기술 문서 (영문)

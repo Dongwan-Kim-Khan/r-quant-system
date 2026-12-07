@@ -7,7 +7,6 @@
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-orange.svg)
 ![WebSocket](https://img.shields.io/badge/WebSocket-Real--Time-red.svg)
 ![KIS OpenAPI](https://img.shields.io/badge/Broker-KIS%20OpenAPI-darkblue.svg)
-![CI/CD](https://img.shields.io/badge/GitHub%20Actions-Daily%20Tracker-lightgrey.svg)
 
 A systematic algorithmic swing-trading and risk management platform designed for US equity markets. The system digitizes the 17-year quantitative trading doctrine of former proprietary trader Alex Oh (알상무)—featuring Ichimoku Cloud crossovers, 3-Month Relative Strength (RS), macroeconomic regime filtering, strict integer position sizing, and disciplined stop-loss execution to eliminate emotional trading errors.
 
@@ -52,12 +51,12 @@ To preserve and operationalize the insights shared across 50+ extensive livestre
 
 ```
 [Phase 1: Genesis & Distillation] --> [Phase 2: Forward Tracker]  --> [Phase 3: Quant SSOT Engine]  --> [Phase 4: Web Terminal]      --> [Phase 5: Hardened Verification]
-50+ Livestream VTT NLP Analysis       GitHub Actions Daily Bot        Domain Quant & Risk Library       FastAPI Backend & Web Terminal   SEC N-PORT Hedge Fund Filings
+50+ Livestream VTT NLP Analysis       Daily Scan & Track Record       Domain Quant & Risk Library       FastAPI Backend & Web Terminal   SEC N-PORT Hedge Fund Filings
 Doctrine Reverse-Engineered (archive) Out-of-sample Testing (history) Concurrency ORDER_MUTEX & WAL     KIS OpenAPI Broker Gateway       Zero-bias PIT Backtester & 50+ E2E
 ```
 
 1. **Phase 1 (Genesis & Knowledge Distillation)**: Codified Ichimoku Cloud crossovers, 3M RS momentum, and macroeconomic risk factors from 50+ livestream transcripts. Preserved permanently in `archive/`.
-2. **Phase 2 (Autonomous Forward Tracker)**: Implemented an automated daily GitHub Actions pipeline (`daily_al_sangmoo_briefing.yml`) compiling a survivorship-bias-free empirical track record (`trade_history.csv`).
+2. **Phase 2 (Autonomous Forward Tracker)**: Built a daily scan that archives every recommendation and replays its later price path under the live exit rules, compiling a survivorship-bias-free empirical track record (SQLite `trades` table). It began as a scheduled GitHub Actions job; the server now records it itself after each US close.
 3. **Phase 3 (Domain Quant Engine & Risk Guardrails)**: Modularized quant logic, introduced the asynchronous `ORDER_MUTEX` to prevent race conditions, and hardened database persistence with SQLite WAL mode.
 4. **Phase 4 (Web Trading Terminal)**: Developed an asynchronous FastAPI backend with WebSocket streaming, integrated Korea Investment & Securities (KIS) OpenAPI, and launched a zero-dependency HTML5/Canvas web terminal (`frontend/`).
 5. **Phase 5 (Hardened Verification)**: Parsed SEC Form N-PORT filings, built a lookahead-bias-free PIT backtester, and implemented 50+ automated test suites.
@@ -115,7 +114,7 @@ flowchart TD
     subgraph ClientLayer["Presentation Layer"]
         UI["Web Trading Terminal (frontend/)"]
         CLI["Batch Launchers (run_terminal.bat)"]
-        GHA["GitHub Actions CI/CD (al_sangmoo_daily_bot.py)"]
+        Bot["Daily Briefing Bot (al_sangmoo_daily_bot.py)"]
     end
 
     subgraph APILayer["FastAPI Gateway (server.py)"]
@@ -148,7 +147,7 @@ flowchart TD
 
     UI <-->|HTTP / WebSocket| APILayer
     CLI --> APILayer
-    GHA --> QuantLayer
+    Bot --> QuantLayer
 
     APILayer --> QuantLayer
     QuantLayer --> RiskLayer
@@ -172,10 +171,10 @@ r-quant-system/
 |-- tests/                      # Core unit tests
 |-- tools_and_tests/            # 50+ security, concurrency, idempotency, and quant tests
 |-- data/                       # Chart data cache and SQLite database files
-|-- daily_reports/              # Daily quant scan markdown archives
+|-- daily_reports/              # Daily briefing HTML archives
 |-- archive/                    # Historical research corpus (50+ YouTube subtitles & NLP notes)
 |-- server.py                   # FastAPI backend application entrypoint (port 8000)
-|-- al_sangmoo_daily_bot.py     # Automated daily scanner and forward tracker bot
+|-- al_sangmoo_daily_bot.py     # Daily briefing bot (run by hand; writes daily_reports/)
 |-- run_terminal.bat            # One-click Windows terminal execution launcher
 |-- 알상무_퀀트_터미널_실행.bat    # Korean console launcher with automatic port recovery
 |-- README.md                   # Primary system documentation (English)

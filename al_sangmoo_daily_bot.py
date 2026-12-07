@@ -1,9 +1,10 @@
 """
-Daily briefing bot, run by the GitHub Actions forward-tracking workflow (12:30 KST).
+Daily briefing bot, run by hand.
 
-main() refreshes the live-stream macro scan and the dashboard feed, updates the
-forward-tracking `trades` table, archives the day's recommendations and writes the
-HTML briefing to daily_reports/ (file only: email dispatch was removed).
+main() refreshes the live-stream macro scan and the dashboard feed, brings the
+recommendation track record (`trades` table) up to date and writes the HTML briefing
+to daily_reports/ (file only: email dispatch was removed). The server keeps the track
+record current on its own (EOD feed keeper); running the bot is never required for it.
 """
 import os
 from dataclasses import dataclass
@@ -24,13 +25,13 @@ from al_sangmoo.core.constants import (
     SLOT_WEIGHTS_BEAR,
     SLOT_WEIGHTS_BULL,
     TRAILING_ACTIVATE_PCT,
-    derive_partial_tp_price,
     derive_stop_price,
     derive_target_price,
     get_active_watchlist,
     get_macro_tailwind_sectors,
 )
 from al_sangmoo.core.frames import flatten_price_columns
+from al_sangmoo.domain.quant.forward_tracking import SHORT_TYPES
 from al_sangmoo.domain.quant.ichimoku import (
     calculate_ichimoku_indicators,
     detect_cloud_trampoline_bounce,
@@ -47,15 +48,14 @@ from al_sangmoo.domain.quant.scoring import (
     classify_3tier_candidates
 )
 from al_sangmoo.domain.risk.position_sizer import calculate_target_shares
-from al_sangmoo.domain.risk.trailing_stop import compute_trailing_floor
+from al_sangmoo.infrastructure import recommendation_tracker
 from al_sangmoo.infrastructure.persistence import (
-    archive_daily_recommendations,
     get_connection,
     get_live_portfolio,
     init_db,
-    save_macro_history_record,
     save_recommendation_matrix_record,
 )
+from al_sangmoo.interfaces.api import eod_feed_keeper
 
 ensure_utf8_stdout()
 
@@ -70,8 +70,6 @@ TRADE_COLUMNS = [
     "date", "ticker", "type", "entry_price", "current_price",
     "pnl_pct", "max_gain_pct", "status", "days_active", "exit_advice"
 ]
-# Forward-tracked recommendations are closed after ~3 months.
-TRACKING_MAX_DAYS = 65
 # The health verdict reports a win rate only once this many trades have closed.
 TRACKING_MIN_CLOSED_TRADES = 4
 
@@ -275,145 +273,35 @@ def _load_trade_history():
     return history_df
 
 
-def _review_open_trade(ticker, row, entry_price, pos_type):
-    """Re-price one open tracked trade and decide whether it stays open. None without market data."""
-    df = yf.download(ticker, period="3mo", interval="1d", progress=False)
-    if df.empty:
-        return None
-    flatten_price_columns(df)
-    df = calculate_ichimoku_indicators(df)
-    last = df.iloc[-1]
-    cur_price = float(last['Close'])
-    kijun = float(last['Kijun'])
-
-    pnl_pct = ((cur_price - entry_price) / entry_price) * 100 if pos_type == 'BULL' else ((entry_price - cur_price) / entry_price) * 100
-    prev_max = float(row.get('max_gain_pct', 0.0))
-    new_max = max(prev_max, pnl_pct)
-    days_active = (datetime.now() - datetime.strptime(row['date'], "%Y-%m-%d")).days
-
-    is_stop_loss = pnl_pct <= -HARD_STOP_PCT or (pos_type == 'BULL' and cur_price < kijun and new_max < TRAILING_ACTIVATE_PCT)
-    atr_14 = float(last['ATR14']) if 'ATR14' in last.index and pd.notna(last['ATR14']) else 0.0
-    peak_high = entry_price * (1.0 + new_max / 100.0)
-    trail_floor = compute_trailing_floor(kijun, peak_high, atr_14) if new_max >= TRAILING_ACTIVATE_PCT else 0.0
-    is_trailing_exit = pos_type == 'BULL' and new_max >= TRAILING_ACTIVATE_PCT and trail_floor > 0 and cur_price < trail_floor
-    is_expired = days_active >= TRACKING_MAX_DAYS
-
-    if is_stop_loss:
-        status = 'CLOSED_STOP'
-        advice = f"손절선(-{HARD_STOP_PCT:.0f}%) 또는 기준선 이탈 ({pnl_pct:.1f}%)"
-    elif is_trailing_exit:
-        status = 'CLOSED_PROFIT'
-        advice = f"무제한 트레일링 익절 (floor ${trail_floor:,.2f}, +{pnl_pct:.1f}%)"
-    elif new_max >= TRAILING_ACTIVATE_PCT:
-        status = 'OPEN'
-        advice = f"트레일링 홀딩 (Let Winners Run, floor ${trail_floor:,.2f}, +{pnl_pct:.1f}%)"
-    elif is_expired:
-        status = 'CLOSED_EXPIRED'
-        advice = f"3개월 만기 도달 포지션 종료 ({pnl_pct:+.1f}%)"
-    else:
-        status = 'OPEN'
-        advice = f"보유 지속 (손절선 ${kijun:,.2f})"
-
-    return {
-        'current_price': cur_price,
-        'pnl_pct': pnl_pct,
-        'max_gain_pct': new_max,
-        'status': status,
-        'days_active': days_active,
-        'exit_advice': advice,
-    }
-
-
-def _new_tracking_row(today_str, pick, pos_type, exit_advice):
-    price = float(pick.get('price') or pick.get('close') or 100.0)
-    return {
-        "date": today_str, "ticker": pick['ticker'], "type": pos_type,
-        "entry_price": price, "current_price": price,
-        "pnl_pct": 0.0, "max_gain_pct": 0.0, "status": "OPEN", "days_active": 0,
-        "exit_advice": exit_advice,
-    }
-
-
-def _save_trade_history(history_df):
-    """Upsert every tracked trade (keyed by date + ticker) with its derived price levels."""
-    try:
-        init_db()
-        with get_connection() as conn:
-            cursor = conn.cursor()
-            for idx, row in history_df.iterrows():
-                e_price = float(row['entry_price'])
-                tgt_p = derive_target_price(e_price)
-                stop_p = derive_stop_price(e_price)
-                part_p = derive_partial_tp_price(e_price)
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                cursor.execute("""
-                INSERT OR REPLACE INTO trades (
-                    id, date, ticker, type, entry_price, current_price,
-                    target_price, partial_tp_price, stop_loss_price,
-                    pnl_pct, max_gain_pct, status, days_active, exit_advice, updated_at
-                )
-                VALUES (
-                    (SELECT id FROM trades WHERE date = ? AND ticker = ?),
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
-                )
-                """, (
-                    row['date'], row['ticker'],
-                    row['date'], row['ticker'], row['type'], e_price, float(row.get('current_price', e_price)),
-                    tgt_p, part_p, stop_p,
-                    float(row.get('pnl_pct', 0.0)), float(row.get('max_gain_pct', 0.0)),
-                    str(row.get('status', 'OPEN')), int(row.get('days_active', 0)),
-                    str(row.get('exit_advice', '보유 지속')), now_str
-                ))
-            conn.commit()
-    except Exception as e:
-        print(f"[SQLite Sync Warning] {e}")
-
-
 def _tracking_health(history_df):
+    """Win rate over the closed recommendations. All of them are longs; legacy shorts are left out."""
     closed = history_df[history_df['status'].str.startswith('CLOSED')]
+    closed = closed[~closed['type'].isin(SHORT_TYPES)]
     if len(closed) < TRACKING_MIN_CLOSED_TRADES:
         return "데이터 누적 단계 (초기 전수 포워드 트래킹 중)"
-    bull_closed = closed[closed['type'] == 'BULL']
-    win_count = len(bull_closed[bull_closed['pnl_pct'] > 0])
-    total_bull = len(bull_closed)
-    win_rate = (win_count / total_bull * 100) if total_bull > 0 else 0
+    win_rate = float((closed['pnl_pct'] > 0).mean() * 100)
     if win_rate >= 50:
         return f"검증 정상 가동 (실전 누적 승률: {win_rate:.1f}%)"
     return f"모형 재점검 기준 도달 (승률: {win_rate:.1f}%)"
 
 
-def evaluate_active_positions_and_update(bull_picks, neutral_picks, bear_picks, today_str):
-    """Forward tracking: re-price open recommendations, add today's picks once, persist, report health."""
-    history_df = _load_trade_history()
+def update_recommendation_track_record() -> str:
+    """
+    Bring the `trades` track record up to date and return its health verdict.
 
-    open_trades = history_df[history_df['status'] == 'OPEN'].copy()
-    for idx, row in open_trades.iterrows():
-        ticker = row['ticker']
-        entry_price = float(row['entry_price'])
-        pos_type = row['type']
-        try:
-            update = _review_open_trade(ticker, row, entry_price, pos_type)
-            if update is not None:
-                for column, value in update.items():
-                    history_df.loc[idx, column] = value
-        except Exception:
-            pass
-
-    existing_today = history_df[history_df['date'] == today_str]
-    if existing_today.empty:
-        entry_advice = f"신규 진입 (목표가 +{TRAILING_ACTIVATE_PCT:.0f}%, 손절가 -{HARD_STOP_PCT:.0f}%)"
-        new_rows = (
-            [_new_tracking_row(today_str, b, "BULL", entry_advice) for b in bull_picks]
-            + [_new_tracking_row(today_str, n, "NEUTRAL", "중립 관망") for n in neutral_picks]
-            + [_new_tracking_row(today_str, s, "BEAR", "리스크 회피 / 숏") for s in bear_picks]
-        )
-        if new_rows:
-            history_df = pd.concat([history_df, pd.DataFrame(new_rows)], ignore_index=True)
-
-    _save_trade_history(history_df)
-    return history_df, _tracking_health(history_df)
+    The same work the server's EOD feed keeper does: replay the open recommendations
+    through the last completed session and, when the confirmed feed is current,
+    archive its picks under the next entry session (once per session).
+    """
+    try:
+        status = eod_feed_keeper.confirmed_feed_status()
+        if status["fresh"]:
+            eod_feed_keeper.record_confirmed_feed(status)
+        else:
+            recommendation_tracker.evaluate_recommendations(status["need_signal_date"])
+    except Exception as e:
+        print(f"[Track Record Warning] {e}")
+    return _tracking_health(_load_trade_history())
 
 
 # ------------------------------------------------------------------------ briefing views
@@ -636,7 +524,7 @@ def _render_page_open(today_str: str, regime: RegimeView) -> str:
         <!-- Header -->
         <div class="header">
             <h1 class="header-title">AL-SANGMOO QUANTITATIVE DAILY COCKPIT</h1>
-            <div class="header-meta">발행일시: {today_str} 12:30 KST | 17년 기관 퀀트 프레임워크 | Global 60 Universe</div>
+            <div class="header-meta">발행일: {today_str} | 17년 기관 퀀트 프레임워크 | Global 60 Universe</div>
         </div>
 """
 
@@ -936,7 +824,7 @@ BRIEFING_PAGE_CLOSE = """
         <!-- Footer -->
         <div class="footer">
             AL-SANGMOO QUANTITATIVE RISK ENGINE • 17-YEAR INSTITUTIONAL ALPHA SYSTEM<br>
-            자동 발행: 매일 12:30 KST (GitHub Actions Forward Pipeline) • Confidential Portfolio Audit
+            Confidential Portfolio Audit
         </div>
     </div>
 </body>
@@ -1012,7 +900,7 @@ def print_markdown_briefing(today_str, dual_consensus, strat1_exclusive, strat2_
 
     md = f"""# 🏛️ AL-SANGMOO QUANT DAILY BRIEFING ({today_str})
 
-* **발행일시**: {today_str} 12:30 KST
+* **발행일**: {today_str}
 * **계좌 총 평가액**: ${tot_equity_usd:,.2f} | **계좌 수익률**: {overall_pnl_pct:+.2f}%
 * **시장 국면**: [{regime.title} · {regime.desc}] (MSI: {msi_score:.1f}pt)
 * **거시 4대 지표**: 10Y `{us10y.get('val', 4.42)}%` | VIX `{vix.get('val', 15.8)}` | WTI `${wti.get('val', 78.5)}`
@@ -1055,8 +943,6 @@ def main():
 
     # 1. Fetch latest YouTube stream, Real-time Macro Gauges & Gate-0 Macro Climate
     stream_info = youtube_stream_scanner.fetch_latest_wepoll_stream()
-    macro_climate = stream_info.get("macro_climate", {})
-    macro_gauges = stream_info.get("macro_gauges", {})
 
     # 2. Build Dashboard Cache Feed & 3-Column Tactical Quant Portfolio
     try:
@@ -1073,18 +959,13 @@ def main():
     # 3. Evaluate User Real Portfolio Positions
     portfolio_alerts = evaluate_user_portfolio_positions()
 
-    # 4. Update Background History (Tier-1 / Tier-2 only; snipers are not bears)
-    bull_picks = dual_consensus[:2]
-    neutral_picks = strat1_exclusive[:2]
-    bear_picks = []
-    history_df, health_status = evaluate_active_positions_and_update(bull_picks, neutral_picks, bear_picks, today_str)
+    # 4. Recommendation track record: replay open picks, archive the confirmed feed's picks once
+    health_status = update_recommendation_track_record()
 
-    # 5. Save Macro Snapshot, Recommendation Matrix, and Archive Daily Recommendations into SQLite
+    # 5. Save the 2+2 recommendation matrix (Tier-1 / Tier-2 only; snipers are not bears)
     try:
-        save_macro_history_record(today_str, macro_climate, macro_gauges)
-        save_recommendation_matrix_record(today_str, bull_picks, neutral_picks, bear_picks)
-        archive_daily_recommendations(today_str, dual_consensus, strat1_exclusive, strat2_exclusive)
-        print("[SQLite DB] Saved macro history, recommendation matrix, and daily recommendation archive.")
+        save_recommendation_matrix_record(today_str, dual_consensus[:2], strat1_exclusive[:2], [])
+        print("[SQLite DB] Saved recommendation matrix.")
     except Exception as e:
         print(f"[SQLite DB Warning] {e}")
 
