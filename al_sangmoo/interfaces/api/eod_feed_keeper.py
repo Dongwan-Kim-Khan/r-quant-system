@@ -9,6 +9,11 @@ only counts as *confirmed* outside US regular hours (an intraday build carries
 today's partial bar), so this loop rebuilds the feed whenever the server is up
 between the post-close settle and the next open -- including right after the
 server starts in the evening.
+
+Once the feed is confirmed, the keeper also hands it to the recommendation track
+record (infrastructure.recommendation_tracker), once per session. That used to be
+the same 12:30 job's work. It is display data only, and a failure there is logged
+and never reaches the feed refresh or the AutoPilot.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from al_sangmoo.core.market_time import (
     now_us_eastern,
 )
 from al_sangmoo.domain.risk import autopilot_trader
+from al_sangmoo.infrastructure import recommendation_tracker
 
 # Rebuild no earlier than this long after the close, so the daily bar is final.
 POST_CLOSE_SETTLE_MINUTES = 60
@@ -37,6 +43,8 @@ RETRY_AFTER_SEC = 1800
 MAX_ATTEMPTS_PER_SESSION = 6
 # Let the server's own startup scan take the scan lock first.
 START_DELAY_SEC = 20
+# A failing track-record update is retried on later ticks, at most this often per session.
+RECORD_MAX_ATTEMPTS = 3
 
 
 def next_us_trading_day(d: date) -> date:
@@ -97,6 +105,23 @@ async def _default_run_scan() -> bool:
     return await run_scan_if_idle()
 
 
+def record_confirmed_feed(status: Dict[str, Any], feed_path: Optional[str] = None) -> Dict[str, Any]:
+    """Re-price the open recommendations and archive the confirmed feed's picks for `status`."""
+    feed = _load_feed(feed_path or autopilot_trader.CONFIRMED_EOD_JSON)
+    if feed is None:
+        raise RuntimeError("confirmed feed is not readable")
+    return recommendation_tracker.record_confirmed_session(
+        feed,
+        status["entry_session_date"],
+        status["need_signal_date"],
+    )
+
+
+async def record_recommendations(status: Dict[str, Any], feed_path: Optional[str] = None) -> Dict[str, Any]:
+    """record_confirmed_feed off the event loop: it downloads a price history per tracked ticker."""
+    return await asyncio.to_thread(record_confirmed_feed, status, feed_path)
+
+
 def _log(message: str) -> None:
     print(f"[EOD Feed Keeper] {message}", flush=True)
 
@@ -110,8 +135,13 @@ class ConfirmedEodFeedKeeper:
         retry_after_sec: float = RETRY_AFTER_SEC,
         max_attempts: int = MAX_ATTEMPTS_PER_SESSION,
         start_delay_sec: float = START_DELAY_SEC,
+        record_session: Optional[Callable[[Dict[str, Any], Optional[str]], Awaitable[Any]]] = None,
     ):
         self._run_scan = run_scan or _default_run_scan
+        # None keeps the keeper to the feed alone; the server's instance records.
+        self._record_session = record_session
+        self._recorded_session: Optional[str] = None
+        self._record_failures: Dict[str, int] = {}
         self.feed_path = feed_path
         self.interval_sec = interval_sec
         self.retry_after_sec = retry_after_sec
@@ -132,7 +162,34 @@ class ConfirmedEodFeedKeeper:
         if result is None:
             result = await self._refresh(status, now, now_ts)
         self.last_result = result
+        if result["fresh"]:
+            await self._record(result)
         return result
+
+    async def _record(self, status: Dict[str, Any]) -> None:
+        """Update the recommendation track record from a confirmed feed, once per session."""
+        session = status["entry_session_date"]
+        if self._record_session is None or self._recorded_session == session:
+            return
+        failures = self._record_failures.get(session, 0)
+        if failures >= RECORD_MAX_ATTEMPTS:
+            return
+        try:
+            summary = await self._record_session(status, self.feed_path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # display data only: never let it disturb the feed keeper
+            self._record_failures = {session: failures + 1}
+            print(
+                f"[EOD Feed Keeper] recommendation record for {session} failed "
+                f"({failures + 1}/{RECORD_MAX_ATTEMPTS}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        self._recorded_session = session
+        self._record_failures = {}
+        _log(f"recommendation record updated for the {session} entry: {summary}")
 
     def _tick_action(self, status, now, now_ts) -> Optional[Dict[str, Any]]:
         if status["fresh"]:
@@ -194,4 +251,4 @@ class ConfirmedEodFeedKeeper:
             self._task.cancel()
 
 
-default_eod_feed_keeper = ConfirmedEodFeedKeeper()
+default_eod_feed_keeper = ConfirmedEodFeedKeeper(record_session=record_recommendations)
