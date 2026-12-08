@@ -1,290 +1,113 @@
-# R-Quant System: 알상무 실전 퀀트 트레이딩 시스템
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="100%" alt="R-Quant System: 미국 주식 스윙 매매 규칙을 코드로 돌리는 개인 연구 프로젝트예요. 일목균형표 예시 차트에 진입, -7%·-10% 손절, +18%에서 켜지는 트레일링 스톱을 표시했어요.">
+</p>
 
-[English](README.md) | [한국어](README.ko.md)
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.ko.md"><b>한국어</b></a>
+</p>
+
+R-Quant System은 한 트레이더의 미국 주식 스윙 매매 규칙을 코드로 옮긴 **개인 연구 프로젝트**예요. 파이썬/FastAPI로 만들었어요. 매일 시장 국면을 확인하고, 3개월 상대강도와 일목균형표 신호로 종목 순위를 매기고, 정수 주식 수로 포지션 크기를 정하고, 정해 둔 손절·트레일링 스톱 규칙을 적용해요. 결과는 로컬 웹 터미널에서 볼 수 있어요. 설정을 바꾸지 않으면 주문은 증권사 모의투자(가상) 서버로만 나가요.
+
+규칙은 유튜브 라이브에서 매매 원칙을 설명한 트레이더 **알상무(Alex Oh)** 의 방식에서 가져왔어요. 이 프로젝트는 알상무 본인과 관련이 없어요.
+
+> **투자 권유가 아니에요.** 개인 연구와 학습을 위한 프로젝트예요. 미래 수익을 약속하지 않아요. 실제 돈으로 돌릴지는 사용자 본인이 판단하고 책임져야 해요.
 
 ![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)
-![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-orange.svg)
-![WebSocket](https://img.shields.io/badge/WebSocket-Real--Time-red.svg)
-![KIS OpenAPI](https://img.shields.io/badge/Broker-KIS%20OpenAPI-darkblue.svg)
+![FastAPI](https://img.shields.io/badge/FastAPI-backend-green.svg)
+![SQLite WAL](https://img.shields.io/badge/SQLite-WAL-orange.svg)
+![KIS OpenAPI](https://img.shields.io/badge/broker-KIS%20OpenAPI%20(paper%20default)-darkblue.svg)
 
-미국 주식 시장을 대상으로 설계된 실전형 알고리즘 스윙 트레이딩 및 위험 관리 시스템입니다. 17년 경력의 전직 프랍 트레이더 알상무(Alex Oh)가 유튜브에서 공유한 실전 매매 철학(일목균형표, 3개월 상대강도, 거시 위험 지표, 분할 매수 및 칼손절 원칙)을 코드로 구현하여, 인간의 감정과 뇌동매매를 배제하고 기계적으로 포트폴리오를 운용하도록 구축되었습니다.
+## 이런 화면이 나와요
 
----
+<p align="center">
+  <img src="./assets/readme/terminal.png" width="100%" alt="로컬 웹 터미널 화면: 섹터별 종목 분포 표, SPY가 200일 이동평균선 위에 있는 S&P 500 강세장 패널, 일목균형표가 그려진 TER 일봉 차트, 기준선·전환선·구름대·복합 상대강도 판정 카드 네 개">
+</p>
 
-## 💡 30초 핵심 요약 (TL;DR)
+`frontend/`의 웹 터미널을 실제로 찍은 화면이에요(2026-10-03 빌드). 포트폴리오·주문·계좌 패널은 잘라 냈어요. 원본은 [`tools_and_tests/dashboard_ter_clicked.png`](tools_and_tests/dashboard_ter_clicked.png)예요.
 
-1. **이 프로젝트는 무엇인가요?**  
-   미국 나스닥/S&P 주요 주도주를 매일 분석하여 상승 확률이 높은 종목을 골라내고, 정해진 룰에 따라 자동 매수 및 손절(-7% EOD / -10% 비상 손절), 익절(+18% 트레일링)을 수행하는 개인 실전용 퀀트 스윙 매매 시스템입니다.
+## 어떻게 판단하나요
 
-2. **왜 이름이 '알상무'인가요?**  
-   17년 동안 시장에서 활동해온 트레이더 '알상무(Alex Oh)'의 50회차 유튜브 라이브 강의 속 매매 룰셋을 음성 전사(VTT) 및 NLP 분석으로 역설계하여, 그의 투자 원칙을 24시간 대신 수행하는 **'디지털 트윈'**을 만들자는 목표로 시작되었기 때문입니다.
+<p align="center">
+  <img src="./assets/readme/pipeline.svg" width="100%" alt="네 단계 순서. 1 국면: SPY가 200일 이동평균선 이상이면 강세, 최대 3슬롯(34/33/33), 아니면 2슬롯(25/25). 2 진입 조건: QQQ가 20일선 이상, 종가가 기준선(Kijun-26) 이상, 복합 상대강도가 QQQ보다 높음. 3 크기: 슬롯당 정수 주식 수, 남는 현금은 QQQ에 보관. 4 청산: 장중 -10%, 종가 -7%, +18%에서 트레일링 바닥선 시작.">
+</p>
 
-3. **지금 바로 무엇을 실행해 볼 수 있나요?**  
-   Windows 환경에서 `run_terminal.bat`을 더블클릭하거나 터미널에서 `python server.py`를 실행하면 로컬 서버(포트 8000)가 열리며, 웹 브라우저를 통해 실시간 트레이딩 대시보드를 직접 사용할 수 있습니다.
+위 값은 현재 규칙(C-2)이에요. 기준값은 [`al_sangmoo/core/constants.py`](al_sangmoo/core/constants.py) 한 곳에 있고, 전체 규칙은 [`PROJECT.md`](PROJECT.md)에 정리돼 있어요.
 
-4. **폴더 구조는 왜 이렇게 나뉘어 있나요?**  
-   - `al_sangmoo/`: 핵심 매매 알고리즘과 백엔드 서버 로직
-   - `frontend/`: 브라우저에서 보는 실시간 웹 트레이딩 대시보드
-   - `archive/`: 프로젝트 초기에 수집했던 50회차 유튜브 자막 및 연구 데이터
-   - `docs/`: 시스템 설계 명세서 및 투자설명서(Prospectus) 문서
-   - `research_and_backtests/`: SEC 공시 데이터 분석 및 과거 수익률 백테스터
+- **국면과 크기.** SPY가 200일선 이상이면 강세로 보고 계좌의 34/33/33%씩 최대 3슬롯, 아래면 25/25%씩 2슬롯이에요. 주식 수는 정수만 써요. 남는 현금은 QQQ에 두고, SPY가 200일선 위이고 VIX가 20 아래일 때만 QLD를 섞어 최대 1.5배까지 써요.
+- **진입**에는 확신도(또는 강세 점수) 60 이상과 재진입 대기 아님도 필요해요. 신호는 직전 거래일 종가로 확정한 것만 쓰고, 주문은 장 시작 뒤 30분(미국 동부 09:30~10:00) 안에 넣어요.
+- **청산**은 시계가 둘이에요. -10% 손절은 장중에, -7% 손절은 종가에 확인해요. 청산한 종목은 24시간 동안 다시 사지 않고, 회수한 돈은 QQQ로 돌려요.
+- **안전장치.** 전역 비동기 락(`ORDER_MUTEX`) 하나가 가디언·오토파일럿·수동 주문을 모두 감싸요. 상태는 SQLite(WAL 모드)에 저장해요. API는 키를 요구하도록 설정할 수 있고, 웹소켓은 접속 출처를 검사해요.
 
----
+## 내 컴퓨터에서 실행하기
 
-## 1. 프로젝트 탄생 배경과 '알상무'의 기원
+파이썬 3.11 이상과 브라우저가 필요해요. 증권사 설정은 기본값이 한국투자증권(KIS) 모의투자 서버예요.
 
-### 트레이더 알상무(Alex Oh)의 실전 철학
-알상무는 월스트리트 프랍 트레이딩과 헤지펀드에서 17년 이상 퀀트 운용을 총괄해온 베테랑 트레이더입니다. 그는 개인 투자자가 시장에서 지속적으로 실패하는 가장 큰 원인이 "감정에 휘둘린 추격 매수, 손절 지연, 원칙 없는 물타기"에 있다고 지적하며, 시장(SPY)보다 강한 주도주를 골라 기계적인 룰셋으로 매매하는 원칙을 설파했습니다.
+```bash
+git clone https://github.com/Dongwan-Kim-Khan/r-quant-system.git
+cd r-quant-system
+python -m venv venv
+source venv/bin/activate        # Windows: .\venv\Scripts\activate
+pip install -r requirements.txt
 
-### 프로젝트의 출발점: '알상무 디지털 트윈'
-라이브 방송의 음성 지식은 시간이 지나면 휘발되기 쉽습니다. 이에 유튜브 50회차 이상의 라이브 음성 전사(VTT) 데이터를 수집하고 텍스트 마이닝을 거쳐, **알상무의 매매 원칙을 인간의 감정적 개입 없이 24시간 작동하는 코드로 구현하고자** 본 프로젝트가 시작되었습니다.
-
-### 왜 'R-Quant System'인가?
-- **R (알)**: 알상무의 핵심 독트린과 정체성을 상징합니다.
-- **R (Relative Strength)**: 주도주를 선별하는 핵심 기준인 3개월 상대강도를 의미합니다.
-- **R (Rule-based Robustness)**: 사전 정의된 규칙에 따라 감정 없이 실행되는 시스템의 규율을 뜻합니다.
-
----
-
-## 2. 프로젝트 5단계 발전 과정
-
-단순한 유튜브 자막 분석 스크립트에서 시작하여, 웹 터미널과 증권사 연동을 갖춘 종합 트레이딩 시스템으로 발전해 왔습니다.
-
-```
-[Phase 1: 기원 및 지식 증류]   -->  [Phase 2: 포워드 트래커]   -->  [Phase 3: 퀀트 SSOT 엔진]   -->  [Phase 4: 웹 터미널 구축]   -->  [Phase 5: 검증 및 하드닝]
-50회차 유튜브 음성 전사 NLP       일일 스캔 및 추천 기록          도메인 퀀트/리스크 가드레일        FastAPI + WebSocket 웹터미널      SEC N-PORT 헤지펀드 지분 추적
-투자 원칙 역설계 (archive/)      수익률 자가검증 (SQLite trades)   주문 동시성 락 (ORDER_MUTEX)     한국투자증권(KIS) 실계좌 연동     무편향 PIT 백테스터, 50여 개 E2E
+cp .env.example .env            # 본인의 KIS OpenAPI 키를 채워요
+python server.py                # http://localhost:8000
 ```
 
-1. **Phase 1 (기원 및 지식 증류)**: 유튜브 50회차 라이브 방송 자막(VTT)을 수집하여 일목균형표(구름대/호전), 3개월 RS 모멘텀, 거시 위험 지표를 수식화하고 원천 자료를 `archive/`에 보존.
-2. **Phase 2 (포워드 트래커)**: 매일 미국 장 마감 후 시장을 자동 스캔하고, 추천 종목의 사후 수익률을 실제 청산 규칙대로 누적 기록(SQLite `trades` 테이블)하여 모델 유효성을 자가 검증. 처음에는 GitHub Actions 예약 작업이었고, 지금은 서버가 미국 장 마감 뒤 직접 기록한다.
-3. **Phase 3 (퀀트 SSOT 엔진)**: 거시 지표, 종목 채점, 포지션 배분 모듈을 분리하고, 다중 주문 충돌을 방지하는 `ORDER_MUTEX`와 SQLite WAL DB를 구축.
-4. **Phase 4 (웹 터미널 구축)**: FastAPI 비동기 백엔드와 실시간 WebSocket 허브, 한국투자증권(KIS) OpenAPI 연동 및 블룸버그 스타일 웹 트레이딩 대시보드(`frontend/`) 개발.
-5. **Phase 5 (검증 및 하드닝)**: SEC Form N-PORT 기관 지분 공시 추적, 미래참조 편향 없는 PIT 백테스터, 보안·동시성·멱등성을 점검하는 50여 개 자동화 테스트 구축.
+Windows에서는 `run_terminal.bat`을 실행하면 마지막 단계와 브라우저 열기까지 해 줘요. 모의투자로 쓰려면 `.env`에서 `KIS_MODE=vps`, `KIS_PAPER_TRADING=true`를 그대로 두세요. `.env`는 git에서 제외돼 있으니 커밋하지 마세요. `.env.example`에는 예시 값만 있어요. 키·시크릿·계좌번호는 스크린샷이나 이슈에도 올리지 마세요.
 
----
+테스트는 `tests/`와 `tools_and_tests/`에 파일 55개가 있어요.
 
-## 3. 핵심 퀀트 프레임워크 및 위험 관리 원칙
-
-```
-+-------------------------------------------------------------------------------+
-|                            거시 위험 지표 (MSI 2.0)                           |
-|        입력 지표: 미국 10년물 국채금리, 달러 인덱스, VIX, 하이일드 스프레드, SPY vs 200 SMA     |
-+---------------------------------------+---------------------------------------+
-                                        |
-                 +----------------------+----------------------+
-                 |                                             |
-        [강세장: SPY >= 200 SMA]                       [약세장: SPY < 200 SMA]
-        최대 3개 슬롯 운용 (34/33/33)                  최대 2개 슬롯 축소 (25/25)
-                 |                                             |
-                 +----------------------+----------------------+
-                                        |
-+---------------------------------------v---------------------------------------+
-|                           종목 발굴 및 확신도 판정                            |
-|   1. 3개월 상대강도(RS) 모멘텀 상위 주도주 선별                               |
-|   2. 일목균형표: 주가 > 구름대, 전환선 > 기준선 골든크로스, 후행스팬 호전              |
-|   3. SEC Form N-PORT 기관 지분 중복도 결합                                    |
-+---------------------------------------+---------------------------------------+
-                                        |
-+---------------------------------------v---------------------------------------+
-|                           체결 및 리스크 가드레일                             |
-|   - 동시성 보호: 글로벌 비동기 ORDER_MUTEX 독점 체결                          |
-|   - 손절선 (Dual Stop): 종가 기준 -7.0% Soft Stop / 장중 -10.0% 비상 Hard Stop |
-|   - 익절선 (Trailing TP): +18.0% 도달 시 발동, 3.0x ATR 트레일링 바닥선 추종    |
-|   - 미할당 자본: 현금 프록시 슬리브(Cash Proxy: QQQ / SGOV / BIL) 자동 파킹   |
-+-------------------------------------------------------------------------------+
+```bash
+pytest tools_and_tests/test_risk_constants_ssot.py -v   # 손절·트레일링 상수
+pytest tools_and_tests/test_domain_quant.py -v          # 점수 계산과 거시 지표
+pytest tools_and_tests/test_idempotent_kis_order.py -v  # 재시도 때 주문 중복 방지
 ```
 
-### 정량적 SSOT 매개변수
-| 항목 | 설정값 | 상세 목적 |
-| :--- | :--- | :--- |
-| **최대 포트폴리오 슬롯 (강세)** | 3슬롯 (34% / 33% / 33%) | 최상위 주도주 3종목에 집중 분할 투자 |
-| **최대 포트폴리오 슬롯 (약세)** | 2슬롯 (25% / 25%) | 시장 하락 국면 시 위험 노출도 축소 및 현금 비중 50% 강제 확보 |
-| **종가 기준 손절 (EOD Stop)** | -7.0% | 장중 일시적 노이즈를 견디고 일봉 종가 마감 시 청산 |
-| **비상 하드 손절 (Emergency Stop)** | -10.0% | 장중 급락 및 갭하락 발생 시 즉시 시장가 비상 탈출 |
-| **트레일링 익절 (Trailing TP)** | +18.0% | 고수익 진입 시 활성화되며 3.0x ATR 기반으로 이익 보존 |
-| **현금 프록시 슬리브** | QQQ / SGOV / BIL | 유휴 자금의 현금 드래그(Cash Drag)를 방지하며 안전 자산에 파킹 |
-| **데이터베이스 영속성** | SQLite WAL Mode | 비동기 데몬 간의 읽기/쓰기 락 경합 제거 |
+## 저장소 구성
 
----
+| 경로 | 내용 |
+| --- | --- |
+| `al_sangmoo/domain/quant/` | 일목균형표 계산, 상대강도 점수, 거시 지표(MSI 2.0), 확신도 순위 |
+| `al_sangmoo/domain/risk/` | 포지션 크기 계산, 포트폴리오 가디언(손절), 오토파일럿 진입, 주문 락, QQQ 현금 보관 |
+| `al_sangmoo/infrastructure/` | SQLite 저장, KIS·모의 증권사 연결 |
+| `server.py`, `frontend/` | 웹소켓 허브가 있는 FastAPI 앱과 브라우저 터미널 |
+| `research_and_backtests/` | 백테스트·점검 스크립트와 보고서, SEC Form N-PORT 보유 내역 파서 |
+| `daily_reports/` | `al_sangmoo_daily_bot.py`가 만든 HTML 일일 브리핑 |
+| `archive/` | 프로젝트의 출발점: 라이브 50회 이상의 자막과 거기서 정리한 노트 |
+| `docs/` | 설계 문서와 인수인계 문서 |
 
-## 4. 시스템 아키텍처
+## 결과와 한계
+
+- **수익률을 주장하지 않아요.** `research_and_backtests/`의 보고서는 시기마다 규칙 버전이 달라요(예전 손절 기준을 쓴 것도 있어요). 숫자를 보기 전에 각 보고서에 적힌 규칙과 기간을 먼저 확인하세요. 백테스트는 실제 매매 결과가 아니고, 여기에는 숫자를 싣지 않았어요.
+- **포워드 트래커.** 미국 장이 끝나면 서버가 추천 종목을 기록하고, 이후 가격을 청산 규칙대로 다시 계산해요. SQLite에 쌓이는 작은 표본 밖 기록일 뿐, 우위가 있다는 증거는 아니에요.
+- **범위.** 미국 주식만, 종목 약 60개, 개인 계좌 규모 하나(코드 기준 $7,500)를 가정해요.
+- **데이터와 증권사.** 주문과 시세는 한국투자증권(KIS) OpenAPI를 쓰고, Yahoo Finance(`yfinance`)가 보조예요. 둘 다 예고 없이 바뀌거나 멈출 수 있어요.
+- **정리할 것.** 저장소에 아직 `LICENSE` 파일이 없어요. MIT로 공개할 계획이에요.
+
+<details>
+<summary>프로젝트가 자라 온 다섯 단계</summary>
+
+1. **지식 정리.** 라이브 50회 이상을 받아 적고 규칙을 수식으로 옮겼어요(일목균형표, 3개월 상대강도, 거시 위험). 원자료는 `archive/`에 있어요.
+2. **포워드 트래커.** 매일 스캔해서 추천을 기록하고 청산 규칙대로 사후 가격을 계산해요. 처음에는 GitHub Actions 예약 작업이었고, 지금은 서버 안에서 돌아요.
+3. **퀀트·리스크 모듈.** 점수, 거시 지표, 포지션 크기를 모듈로 나누고 주문 락과 SQLite WAL을 넣었어요.
+4. **웹 터미널.** FastAPI, 웹소켓 갱신, KIS OpenAPI 연결, `frontend/` 대시보드를 만들었어요.
+5. **검증.** SEC Form N-PORT 파서, 미래 데이터를 쓰지 않도록 만든 시점 기준 백테스터, 보안·동시성·멱등성 테스트를 추가했어요.
+
+</details>
+
+<details>
+<summary>구조도</summary>
 
 ```mermaid
 flowchart TD
-    subgraph ClientLayer["프레젠테이션 계층"]
-        UI["웹 트레이딩 터미널 (frontend/)"]
-        CLI["원클릭 배치 런처 (run_terminal.bat)"]
-        Bot["Daily Briefing Bot (al_sangmoo_daily_bot.py)"]
-    end
-
-    subgraph APILayer["FastAPI 게이트웨이 (server.py)"]
-        Auth["API 키 및 CSWSH 오리진 가드"]
-        RouterPortfolio["포트폴리오 라우터"]
-        RouterScanner["스캐너 라우터"]
-        RouterBroker["브로커 라우터"]
-        WSHub["WebSocket 브로드캐스트 허브 (al_sangmoo/api/hub.py)"]
-    end
-
-    subgraph QuantLayer["도메인 퀀트 엔진 (al_sangmoo/domain/)"]
-        Macro["MSI 2.0 거시 위험 판정 (macro.py)"]
-        Momentum["3M RS 상대강도 엔진 (scoring.py)"]
-        Ichimoku["일목균형표 지표 계산 (ichimoku.py)"]
-        Conviction["확신도 순위 산정 (conviction_engine.py)"]
-    end
-
-    subgraph RiskLayer["리스크 가드레일 (al_sangmoo/domain/risk/)"]
-        Mutex["비동기 ORDER_MUTEX"]
-        Guardian["PortfolioGuardian (손절/익절 감시)"]
-        Autopilot["AutopilotTrader (매크로 슬롯 배분)"]
-        Proxy["현금 프록시 슬리브 (QQQ/SGOV)"]
-    end
-
-    subgraph InfraLayer["인프라 계층"]
-        DB[(SQLite WAL: quant_trades.db)]
-        KISGateway["한국투자증권(KIS) OpenAPI 게이트웨이"]
-        DataCache["유니버스 및 차트 캐시 (data/)"]
-    end
-
-    UI <-->|HTTP / WebSocket| APILayer
-    CLI --> APILayer
-    Bot --> QuantLayer
-
-    APILayer --> QuantLayer
-    QuantLayer --> RiskLayer
-    RiskLayer --> Mutex
-    Mutex --> KISGateway
-    Mutex --> DB
-    WSHub -.->|실시간 상태 푸시| UI
-    DataCache -.-> QuantLayer
+    UI["웹 터미널 (frontend/)"] <-->|HTTP / WebSocket| API["FastAPI (server.py)"]
+    Bot["일일 브리핑 봇"] --> Quant
+    API --> Quant["퀀트 도메인: 일목균형표, RS, MSI, 확신도"]
+    Quant --> Risk["리스크: 크기 계산, 가디언, 오토파일럿, 현금 보관"]
+    Risk --> Lock["ORDER_MUTEX"]
+    Lock --> Broker["KIS OpenAPI / 모의 증권사"]
+    Lock --> DB[("SQLite WAL")]
+    Cache["유니버스·차트 캐시 (data/)"] -.-> Quant
 ```
 
----
-
-## 5. 저장소 디렉터리 안내
-
-```
-r-quant-system/
-|-- al_sangmoo/                 # 프로덕션 코어 파이썬 패키지 (매매 알고리즘, 리스크 가드레일, 브로커 게이트웨이)
-|-- frontend/                   # 실시간 웹 트레이딩 대시보드 (HTML, CSS, JS, Canvas 차트)
-|-- docs/                       # 시스템 설계서 및 투자설명서 문서 (prospectus, handoffs, archive)
-|-- research_and_backtests/     # SEC Form N-PORT 기관 지분 파서 및 백테스터
-|-- tests/                      # 핵심 기능 단위 테스트
-|-- tools_and_tests/            # 50여 개 보안, 동시성, 멱등성, 퀀트 E2E 테스트 스위트
-|-- data/                       # 차트 캐시 및 SQLite 데이터베이스
-|-- daily_reports/              # 일일 브리핑 HTML 아카이브
-|-- archive/                    # 과거 연구 유산 (유튜브 50회차 자막 VTT 및 NLP 마크다운 문서)
-|-- server.py                   # FastAPI 메인 백엔드 서버 진입점 (포트 8000)
-|-- al_sangmoo_daily_bot.py     # 일일 브리핑 봇 (수동 실행, daily_reports/ 생성)
-|-- run_terminal.bat            # 윈도우 원클릭 표준 터미널 실행 스크립트
-|-- 알상무_퀀트_터미널_실행.bat    # 한국어 콘솔 런처 (포트 자동 점유 해제 및 브라우저 기동)
-|-- README.md                   # 메인 기술 문서 (영문)
-`-- README.ko.md                # 메인 기술 문서 (한국어)
-```
-
----
-
-## 6. 설치 및 실행 방법
-
-### 6.1 요구 환경
-- Python 3.11 이상
-- Git
-- 모던 웹 브라우저 (Chrome, Edge, Firefox)
-
-### 6.2 설치
-```bash
-# 저장소 복제
-git clone https://github.com/DoDuekChill/r-quant-system.git
-cd r-quant-system
-
-# 가상환경 생성 및 활성화
-python -m venv venv
-# Windows:
-.\venv\Scripts\activate
-# Linux/macOS:
-source venv/bin/activate
-
-# 의존성 패키지 설치
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-### 6.3 환경 변수 설정
-`.env.example` 파일을 복사하여 `.env` 파일을 생성합니다:
-
-```bash
-cp .env.example .env
-```
-
-`.env` 파일에 모의투자 또는 실계좌 API 키를 입력합니다. **실제 인증 키가 포함된 `.env` 파일은 절대 깃에 커밋해서는 안 됩니다.**
-
-```ini
-# 운용 모드: 'paper' (모의투자) 또는 'live' (실계좌 자동매매)
-ENVIRONMENT=paper
-
-# 한국투자증권(KIS) OpenAPI 인증 정보 (더미 예시)
-KIS_APP_KEY=your_kis_app_key_here
-KIS_APP_SECRET=your_kis_app_secret_here
-KIS_CANO=12345678
-KIS_ACNT_PRDT_CD=01
-
-# 시스템 보안
-API_SECRET_KEY=your_random_secret_token_here
-REQUIRE_AUTH=false
-
-# 퀀트 엔진 리스크 파라미터
-STOP_LOSS_PCT=0.07
-EMERGENCY_STOP_LOSS_PCT=0.10
-TAKE_PROFIT_PCT=0.18
-```
-
-### 6.4 플랫폼 실행
-
-#### 방법 1: 원클릭 배치 런처 실행 (Windows)
-`run_terminal.bat`을 실행합니다. 8000 포트 점유 프로세스를 정리하고 서버를 띄운 뒤 브라우저를 엽니다.
-
-```cmd
-run_terminal.bat
-```
-
-#### 방법 2: 수동 명령줄 실행
-```bash
-python server.py
-```
-
-서버 기동 후 브라우저에서 아래 주소로 접속합니다:
-```
-http://localhost:8000
-```
-
----
-
-## 7. 자동화 테스트 및 검증
-
-```bash
-# 퀀트 스코어링 및 거시 지표(MSI) 단위 테스트
-pytest tools_and_tests/test_domain_quant.py -v
-
-# 단일 진실 공급원(SSOT) 리스크 불변성 테스트
-pytest tools_and_tests/test_risk_constants_ssot.py -v
-
-# 손절선 및 트레일링 익절 로직 검증
-pytest tools_and_tests/test_backtest_stop_ssot.py -v
-
-# 네트워크 재시도 시 주문 멱등성 검증
-pytest tools_and_tests/test_idempotent_kis_order.py -v
-```
-
----
-
-## 8. 보안 및 면책 조항
-
-- **투자 권유 배제**: 본 소프트웨어는 개인적인 퀀트 연구 및 알고리즘 트레이딩 실습 목적으로 개발되었습니다. 모든 투자 판단과 책임은 사용자 본인에게 있습니다.
-- **인증 정보 보호**: 증권사 API Key, 시크릿, 계좌번호는 로컬 `.env` 환경 변수로만 관리되어야 합니다. 저장소의 `.gitignore`는 모든 인증 및 토큰 파일을 엄격히 배제합니다.
-
----
-
-## 9. 라이선스
-
-본 프로젝트는 MIT 라이선스에 따라 배포됩니다. 자세한 사항은 [LICENSE](LICENSE)를 참조하시기 바랍니다.
+</details>

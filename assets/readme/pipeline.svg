@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" role="img" aria-labelledby="t d">
+<title id="t">How R-Quant System decides</title>
+<desc id="d">Four stages in order: market regime, entry gates, position sizing, exits. Every order is serialized by one lock and logged to SQLite. The broker defaults to the KIS paper endpoint.</desc>
+<rect width="1200" height="640" rx="24" fill="#0B0F14"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Malgun Gothic',sans-serif">
+<rect x="48" y="40" width="1104" height="112" rx="14" fill="#10161D" stroke="#1F2833" stroke-width="2"/>
+<rect x="48" y="40" width="8" height="112" rx="4" fill="#2DD4A7"/>
+<text x="88" y="108" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="44" font-weight="700" fill="#2DD4A7">1</text>
+<text x="144" y="106" font-size="32" font-weight="700" fill="#E8ECF1">Regime</text>
+<text x="360" y="88" font-size="22" fill="#E8ECF1">bull when SPY is at or above its 200-day SMA</text>
+<text x="360" y="126" font-size="22" fill="#8F9AAB">bull: up to 3 slots (34 / 33 / 33)   bear: 2 slots (25 / 25)</text>
+<path d="M100 152v16" stroke="#3A4656" stroke-width="3"/>
+<rect x="48" y="168" width="1104" height="112" rx="14" fill="#10161D" stroke="#1F2833" stroke-width="2"/>
+<rect x="48" y="168" width="8" height="112" rx="4" fill="#2DD4A7"/>
+<text x="88" y="236" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="44" font-weight="700" fill="#2DD4A7">2</text>
+<text x="144" y="234" font-size="32" font-weight="700" fill="#E8ECF1">Entry gates</text>
+<text x="360" y="216" font-size="22" fill="#E8ECF1">QQQ at or above its 20-day SMA, price at or above Kijun-26</text>
+<text x="360" y="254" font-size="22" fill="#8F9AAB">composite RS above QQQ's (0.40 RS21 + 0.35 RS63 + 0.25 RS126)</text>
+<path d="M100 280v16" stroke="#3A4656" stroke-width="3"/>
+<rect x="48" y="296" width="1104" height="112" rx="14" fill="#10161D" stroke="#1F2833" stroke-width="2"/>
+<rect x="48" y="296" width="8" height="112" rx="4" fill="#F2B33D"/>
+<text x="88" y="364" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="44" font-weight="700" fill="#F2B33D">3</text>
+<text x="144" y="362" font-size="32" font-weight="700" fill="#E8ECF1">Sizing</text>
+<text x="360" y="344" font-size="22" fill="#E8ECF1">whole shares per slot; idle cash parks in QQQ</text>
+<text x="360" y="382" font-size="22" fill="#8F9AAB">QLD mix up to 1.5x only if SPY above SMA200 and VIX below 20</text>
+<path d="M100 408v16" stroke="#3A4656" stroke-width="3"/>
+<rect x="48" y="424" width="1104" height="112" rx="14" fill="#10161D" stroke="#1F2833" stroke-width="2"/>
+<rect x="48" y="424" width="8" height="112" rx="4" fill="#F0616D"/>
+<text x="88" y="492" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="44" font-weight="700" fill="#F0616D">4</text>
+<text x="144" y="490" font-size="32" font-weight="700" fill="#E8ECF1">Exits</text>
+<text x="360" y="472" font-size="22" fill="#E8ECF1">-10% intraday emergency stop, -7% end-of-day close stop</text>
+<text x="360" y="510" font-size="22" fill="#8F9AAB">+18% arms a trailing floor: max(Kijun-26, peak - 3 x ATR14)</text>
+<text x="48" y="586" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="20" fill="#2DD4A7">every order: one global lock (ORDER_MUTEX) &#8594; broker &#8594; SQLite log</text>
+<text x="48" y="618" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="20" fill="#8F9AAB">default broker: KIS paper (vps) endpoint, KIS_PAPER_TRADING=true</text>
+</g></svg>
